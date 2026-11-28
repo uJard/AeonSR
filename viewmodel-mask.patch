@@ -1,7 +1,37 @@
-diff -ru AeonSR-orig/include/aeon_sr/core/settings.hpp AeonSR-main/include/aeon_sr/core/settings.hpp
+diff -ruN AeonSR-orig/CMakeLists.txt AeonSR-main/CMakeLists.txt
+--- AeonSR-orig/CMakeLists.txt	2026-11-28 04:44:12.313897609 +0000
++++ AeonSR-main/CMakeLists.txt	2026-11-28 22:37:48.752941013 +0000
+@@ -186,6 +186,7 @@
+   src/jitter/frame_shift.cpp
+   src/core/frame_observer.cpp
+   src/jitter/hud_restore.cpp
++  src/post/motion_blur.cpp
+   src/interop/gpu12.cpp
+   src/core/gpu_vendor.cpp
+   src/motion/guide_builder.cpp
+diff -ruN AeonSR-orig/include/aeon_sr/core/app.hpp AeonSR-main/include/aeon_sr/core/app.hpp
+--- AeonSR-orig/include/aeon_sr/core/app.hpp	2026-11-28 04:44:12.315548478 +0000
++++ AeonSR-main/include/aeon_sr/core/app.hpp	2026-11-28 22:37:48.757305333 +0000
+@@ -42,6 +42,7 @@
+ #include "aeon_sr/ngx/ngx_runtime.hpp"
+ #include "aeon_sr/ngx/ngx_runtime_d3d12.hpp"
+ #include "aeon_sr/depth/depth_normalize.hpp"
++#include "aeon_sr/post/motion_blur.hpp"
+ #include "aeon_sr/motion/optical_flow.hpp"
+ #include "aeon_sr/core/panel.hpp"
+ #include "aeon_sr/jitter/scene_jitter_hooks.hpp"
+@@ -337,6 +338,7 @@
+ 	ViewportClip viewport_clip() const noexcept;
+ 	FrameShiftD3D12 frame_shift_;
+ 	HudRestoreD3D12 hud_restore_;
++	MotionBlurD3D12 motion_blur_;
+ 	FrameObserverD3D12 observer_;
+ 	bool observed_ = false;
+ 	PictureHold picture_hold_;
+diff -ruN AeonSR-orig/include/aeon_sr/core/settings.hpp AeonSR-main/include/aeon_sr/core/settings.hpp
 --- AeonSR-orig/include/aeon_sr/core/settings.hpp	2026-11-28 04:44:12.317405013 +0000
-+++ AeonSR-main/include/aeon_sr/core/settings.hpp	2026-11-28 20:56:31.339894969 +0000
-@@ -242,6 +242,11 @@
++++ AeonSR-main/include/aeon_sr/core/settings.hpp	2026-11-28 22:37:48.755268557 +0000
+@@ -242,6 +242,18 @@
  	unsigned int report_key = 0;
  	std::string flight_fault;
  	bool keep_interface = true;
@@ -10,10 +40,17 @@ diff -ru AeonSR-orig/include/aeon_sr/core/settings.hpp AeonSR-main/include/aeon_
 +	// fewer search iterations, a smaller search radius and fewer comparison samples per
 +	// pixel. Cheaper on the GPU, but fast camera movement may be tracked less well.
 +	bool flow_balanced = false;
++
++	// Motion blur, applied to the finished picture from Aeon SR's own motion vectors.
++	bool motion_blur = false;
++	float motion_blur_amount = 0.5f;
++	unsigned int motion_blur_samples = 16;
++	float motion_blur_max_px = 48.0f;
++	bool motion_blur_keep_weapon = true;
  	bool force_system_memory = false;
  
  #if AEONSR_FRAME_GENERATION
-@@ -305,6 +310,17 @@
+@@ -305,6 +317,17 @@
  	bool verbose_log = false;
  
  	unsigned int debug_view = 0;
@@ -31,7 +68,7 @@ diff -ru AeonSR-orig/include/aeon_sr/core/settings.hpp AeonSR-main/include/aeon_
  };
  
  void load_settings(Settings &out, const std::wstring &ini_path);
-diff -ru AeonSR-orig/include/aeon_sr/depth/depth_normalize.hpp AeonSR-main/include/aeon_sr/depth/depth_normalize.hpp
+diff -ruN AeonSR-orig/include/aeon_sr/depth/depth_normalize.hpp AeonSR-main/include/aeon_sr/depth/depth_normalize.hpp
 --- AeonSR-orig/include/aeon_sr/depth/depth_normalize.hpp	2026-11-28 04:44:12.317664415 +0000
 +++ AeonSR-main/include/aeon_sr/depth/depth_normalize.hpp	2026-11-28 04:44:44.864936273 +0000
 @@ -10,6 +10,16 @@
@@ -69,10 +106,112 @@ diff -ru AeonSR-orig/include/aeon_sr/depth/depth_normalize.hpp AeonSR-main/inclu
  	};
  
  	ID3D12Device *device_ = nullptr;
-diff -ru AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
+diff -ruN AeonSR-orig/include/aeon_sr/post/motion_blur.hpp AeonSR-main/include/aeon_sr/post/motion_blur.hpp
+--- AeonSR-orig/include/aeon_sr/post/motion_blur.hpp	1970-01-01 00:00:00.000000000 +0000
++++ AeonSR-main/include/aeon_sr/post/motion_blur.hpp	2026-11-28 22:36:15.215753607 +0000
+@@ -0,0 +1,78 @@
++#pragma once
++
++#include <d3d12.h>
++#include <dxgi.h>
++
++#include <cstdint>
++
++#include "aeon_sr/interop/gpu12.hpp"
++
++namespace aeon_sr {
++
++// Settings for the motion blur pass. It runs on the finished, upscaled picture and uses
++// the motion vectors Aeon SR already measured (so camera and object movement both blur)
++// together with the normalised depth (so a fast object does not smear over things in
++// front of it).
++struct MotionBlurParams {
++	// Shutter: how much of the frame-to-frame movement is blurred. 1.0 = the full distance
++	// a pixel moved since the last frame. Typical values are 0.3 to 1.0.
++	float amount = 0.5f;
++	// Samples taken along the blur direction (4 to 48). More is smoother and slower.
++	uint32_t samples = 16;
++	// Longest blur streak, in pixels of the final picture.
++	float max_px = 48.0f;
++	// Leave pixels that the viewmodel mask wrote as "nearest possible depth" unblurred.
++	bool skip_viewmodel = true;
++};
++
++class MotionBlurD3D12 {
++public:
++	// Blurs `color` in place. Returns false (leaving the picture untouched) when the pass
++	// cannot run: missing motion vectors, a colour texture that cannot be rendered to, or a
++	// pipeline that failed to build. `depth` may be null.
++	bool apply(ID3D12Device *device, ID3D12CommandQueue *queue, Gpu12Fence &fence,
++		ID3D12GraphicsCommandList *cmd, ID3D12Resource *color, D3D12_RESOURCE_STATES color_state,
++		ID3D12Resource *motion, D3D12_RESOURCE_STATES motion_state,
++		ID3D12Resource *depth, D3D12_RESOURCE_STATES depth_state, const MotionBlurParams &params);
++
++	void release() noexcept;
++
++private:
++	struct BlurPso {
++		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
++		ID3D12PipelineState *pso = nullptr;
++	};
++
++	bool ensure_pipeline(ID3D12Device *device);
++	bool ensure_targets(ID3D12Device *device, ID3D12CommandQueue *queue, Gpu12Fence &fence,
++		const D3D12_RESOURCE_DESC &color_desc);
++	ID3D12PipelineState *make_pso(ID3D12Device *device, void *ps_blob, DXGI_FORMAT rtv);
++	ID3D12PipelineState *blur_pso(ID3D12Device *device, DXGI_FORMAT rtv);
++	bool pass(ID3D12Device *device, ID3D12GraphicsCommandList *cmd, ID3D12PipelineState *pso,
++		ID3D12Resource *dst, DXGI_FORMAT dst_format, uint32_t dst_w, uint32_t dst_h,
++		ID3D12Resource *const (&srvs)[5], const DXGI_FORMAT (&formats)[5], const float *constants);
++
++	ID3D12RootSignature *root_ = nullptr;
++	ID3D12PipelineState *tile_pso_ = nullptr;
++	ID3D12PipelineState *neigh_pso_ = nullptr;
++	BlurPso blur_[4]{};
++	void *vs_ = nullptr;
++	void *ps_tile_ = nullptr;
++	void *ps_neigh_ = nullptr;
++	void *ps_blur_ = nullptr;
++	ID3D12DescriptorHeap *srv_heap_ = nullptr;
++	ID3D12DescriptorHeap *rtv_heap_ = nullptr;
++	uint32_t srv_stride_ = 0, rtv_stride_ = 0;
++	uint32_t ring_ = 0;
++	bool failed_ = false;
++
++	ID3D12Resource *scratch_ = nullptr;
++	ID3D12Resource *tile_ = nullptr;
++	ID3D12Resource *neigh_ = nullptr;
++	DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
++	uint32_t w_ = 0, h_ = 0;
++	uint32_t tile_w_ = 0, tile_h_ = 0;
++	bool targets_failed_ = false;
++};
++
++}
+diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
 --- AeonSR-orig/src/core/app.cpp	2026-11-28 04:44:12.325338204 +0000
-+++ AeonSR-main/src/core/app.cpp	2026-11-28 20:56:31.341937890 +0000
-@@ -1257,8 +1257,15 @@
++++ AeonSR-main/src/core/app.cpp	2026-11-28 22:37:48.759879893 +0000
+@@ -531,6 +531,19 @@
+ 	probe_scene_ = nullptr;
+ 	hud_detected_ = false;
+ 	interface_split_ = false;
++	if (settings_.motion_blur && !scope_list_lost_ && !game_scale_.active && inputs.have_motion_vectors &&
++		inputs.engine.ready() && inputs.engine.motion != nullptr) {
++		MotionBlurParams blur;
++		blur.amount = settings_.motion_blur_amount;
++		blur.samples = settings_.motion_blur_samples;
++		blur.max_px = settings_.motion_blur_max_px;
++		blur.skip_viewmodel = settings_.motion_blur_keep_weapon && settings_.viewmodel_mask;
++		engine_journal_note(L"motion blur");
++		(void)motion_blur_.apply(inputs.engine.device, inputs.engine.queue, frame_shift_fence_, inputs.engine.cmd,
++			inputs.engine.color, inputs.engine.color_state, inputs.engine.motion, inputs.engine.motion_state,
++			inputs.depth_provider == DepthProvider::Normalized ? inputs.engine.depth : nullptr,
++			inputs.engine.depth_state, blur);
++	}
+ 	const FrameInputs &shown = game_scale_.active && game_scale_.done ? game_scale_shown_ : inputs;
+ 	debug_view_.apply(settings_.debug_view, shown, depth_how_);
+ 	if (upscaler_capture_.scope_recording() && !scope_list_lost_)
+@@ -1257,8 +1270,15 @@
  		? drawn.y * static_cast<float>(src_desc.Height) / static_cast<float>(inputs.height) : 0.0f;
  	const FrameValidRect band = frame_valid_rect(sx, sy, static_cast<uint32_t>(src_desc.Width), src_desc.Height,
  		viewport_clip());
@@ -89,7 +228,7 @@ diff -ru AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  		depth_failed_ = true;
  		return;
  	}
-@@ -1392,7 +1399,9 @@
+@@ -1392,7 +1412,9 @@
  	ID3D12Resource *const depth12 = inputs.depth_provider == DepthProvider::Normalized
  		? inputs.engine.depth : nullptr;
  
@@ -100,10 +239,18 @@ diff -ru AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  
  	flow_.set_depth_logarithmic(depth_how_.logarithmic);
  	flow_.set_depth_from_motion(want_depth_from_motion(settings_.depth_from_motion,
-diff -ru AeonSR-orig/src/core/panel.cpp AeonSR-main/src/core/panel.cpp
+@@ -2245,6 +2267,7 @@
+ 	release_game_scale();
+ 	frame_shift_fence_.release();
+ 	hud_restore_.release();
++	motion_blur_.release();
+ 	observer_.release();
+ #if AEONSR_FRAME_GENERATION
+ 	framegen_.engine_gone();
+diff -ruN AeonSR-orig/src/core/panel.cpp AeonSR-main/src/core/panel.cpp
 --- AeonSR-orig/src/core/panel.cpp	2026-11-28 04:44:12.328402104 +0000
-+++ AeonSR-main/src/core/panel.cpp	2026-11-28 20:56:31.342739587 +0000
-@@ -1411,6 +1411,46 @@
++++ AeonSR-main/src/core/panel.cpp	2026-11-28 22:37:48.760496962 +0000
+@@ -1411,6 +1411,77 @@
  			technical_hint(state.debug_view_note);
  	}
  
@@ -147,13 +294,44 @@ diff -ru AeonSR-orig/src/core/panel.cpp AeonSR-main/src/core/panel.cpp
 +			actions.persist = true;
 +	}
 +
++	ui::subsection("Motion blur");
++	if (ui::toggle("Motion blur", &settings.motion_blur)) {
++		actions.invalidate_history = true;
++		actions.persist = true;
++	}
++	hint("Blurs along the motion Aeon SR measures, so turning the camera and moving objects both streak. "
++		"It runs after upscaling and costs some GPU time, more with more samples.");
++	{
++		const ui::Dim dim(!settings.motion_blur);
++		ui::slider_float("Amount of blur", &settings.motion_blur_amount, 0.0f, 2.0f, "%.2f",
++			ImGuiSliderFlags_AlwaysClamp);
++		hint("How much of each frame's movement is blurred. 1.00 blurs the whole distance a pixel moved since "
++			"the last frame. Around 0.30 to 0.60 looks natural.");
++		if (ImGui::IsItemDeactivatedAfterEdit())
++			actions.persist = true;
++		int samples = static_cast<int>(settings.motion_blur_samples);
++		if (ui::slider_int("Samples", &samples, 4, 48, "%d"))
++			settings.motion_blur_samples = static_cast<unsigned int>(samples);
++		hint("Taps along each blur streak. More is smoother but slower; 12 to 20 is a good range.");
++		if (ImGui::IsItemDeactivatedAfterEdit())
++			actions.persist = true;
++		ui::slider_float("Longest blur (pixels)", &settings.motion_blur_max_px, 8.0f, 128.0f, "%.0f",
++			ImGuiSliderFlags_AlwaysClamp);
++		hint("Caps how long a streak can get, so very fast turns do not smear the whole screen.");
++		if (ImGui::IsItemDeactivatedAfterEdit())
++			actions.persist = true;
++		if (ui::toggle("Keep the weapon sharp", &settings.motion_blur_keep_weapon))
++			actions.persist = true;
++		hint("Does not blur the weapon. Needs the viewmodel mask above to be switched on.");
++	}
++
  	ui::subsection(TR(sub_about));
  	note("Powered by NVIDIA DLSS and the NVIDIA NGX SDK.");
  	note("NVIDIA, NVIDIA RTX and GeForce RTX are trademarks of NVIDIA Corporation.");
-diff -ru AeonSR-orig/src/core/settings.cpp AeonSR-main/src/core/settings.cpp
+diff -ruN AeonSR-orig/src/core/settings.cpp AeonSR-main/src/core/settings.cpp
 --- AeonSR-orig/src/core/settings.cpp	2026-11-28 04:44:12.328860099 +0000
-+++ AeonSR-main/src/core/settings.cpp	2026-11-28 20:56:31.340902522 +0000
-@@ -318,6 +318,13 @@
++++ AeonSR-main/src/core/settings.cpp	2026-11-28 22:37:48.756505766 +0000
+@@ -318,6 +318,20 @@
  	return std::clamp(v, 0.0f, kSharpnessMax);
  }
  
@@ -164,10 +342,17 @@ diff -ru AeonSR-orig/src/core/settings.cpp AeonSR-main/src/core/settings.cpp
 +	return std::clamp(v, 0.0f, 1.0f);
 +}
 +
++static float clamp_range_setting(float v, float lo, float hi, float fallback) noexcept
++{
++	if (std::isnan(v))
++		return fallback;
++	return std::clamp(v, lo, hi);
++}
++
  void load_settings(Settings &out, const std::wstring &ini_path)
  {
  	out = Settings{};
-@@ -442,6 +449,12 @@
+@@ -442,6 +456,12 @@
  		else if (key == "JitterTestedQuads") out.jitter_tested_quads = parse_bool(val);
  		else if (key == "JitterSceneQuads") out.jitter_scene_quads = parse_bool(val);
  		else if (key == "DepthRegrid") out.depth_regrid = parse_bool(val);
@@ -180,23 +365,33 @@ diff -ru AeonSR-orig/src/core/settings.cpp AeonSR-main/src/core/settings.cpp
  		else if (key == "DepthFromMotion") out.depth_from_motion = parse_bool(val);
  		else if (key == "UpscalerCapture") out.upscaler_capture = parse_bool(val);
  		else if (key == "ScopeCapture") out.scope_capture = parse_bool(val);
-@@ -470,6 +483,7 @@
+@@ -470,6 +490,12 @@
  		}
  		else if (key == "FlightFault") out.flight_fault = val;
  		else if (key == "KeepInterface") out.keep_interface = parse_bool(val);
 +		else if (key == "FlowBalanced") out.flow_balanced = parse_bool(val);
++		else if (key == "MotionBlur") out.motion_blur = parse_bool(val);
++		else if (key == "MotionBlurAmount") out.motion_blur_amount = clamp_range_setting(static_cast<float>(std::atof(val.c_str())), 0.0f, 2.0f, 0.5f);
++		else if (key == "MotionBlurSamples") out.motion_blur_samples = static_cast<unsigned int>(std::clamp(static_cast<long>(std::strtol(val.c_str(), nullptr, 10)), 4l, 48l));
++		else if (key == "MotionBlurMaxPx") out.motion_blur_max_px = clamp_range_setting(static_cast<float>(std::atof(val.c_str())), 8.0f, 128.0f, 48.0f);
++		else if (key == "MotionBlurKeepWeapon") out.motion_blur_keep_weapon = parse_bool(val);
  		else if (key == "ForceSystemMemory") out.force_system_memory = parse_bool(val);
  #if AEONSR_FRAME_GENERATION
  		else if (key == "FrameGeneration") out.frame_generation = parse_bool(val);
-@@ -609,6 +623,7 @@
+@@ -609,6 +635,12 @@
  	if (!in.flight_fault.empty())
  		out << "FlightFault=" << in.flight_fault << "\n";
  	out << "KeepInterface=" << (in.keep_interface ? 1 : 0) << "\n";
 +	out << "FlowBalanced=" << (in.flow_balanced ? 1 : 0) << "\n";
++	out << "MotionBlur=" << (in.motion_blur ? 1 : 0) << "\n";
++	out << "MotionBlurAmount=" << clamp_range_setting(in.motion_blur_amount, 0.0f, 2.0f, 0.5f) << "\n";
++	out << "MotionBlurSamples=" << std::clamp(in.motion_blur_samples, 4u, 48u) << "\n";
++	out << "MotionBlurMaxPx=" << clamp_range_setting(in.motion_blur_max_px, 8.0f, 128.0f, 48.0f) << "\n";
++	out << "MotionBlurKeepWeapon=" << (in.motion_blur_keep_weapon ? 1 : 0) << "\n";
  	out << "ForceSystemMemory=" << (in.force_system_memory ? 1 : 0) << "\n";
  #if AEONSR_FRAME_GENERATION
  	out << "FrameGeneration=" << (in.frame_generation ? 1 : 0) << "\n";
-@@ -642,6 +657,12 @@
+@@ -642,6 +674,12 @@
  	out << "DebugInfo=" << (in.debug_info ? 1 : 0) << "\n";
  	out << "VerboseLog=" << (in.verbose_log ? 1 : 0) << "\n";
  	out << "DebugView=" << (in.debug_view < kDebugViewCount ? in.debug_view : 0u) << "\n";
@@ -209,7 +404,7 @@ diff -ru AeonSR-orig/src/core/settings.cpp AeonSR-main/src/core/settings.cpp
  }
  
  }
-diff -ru AeonSR-orig/src/depth/depth_normalize.cpp AeonSR-main/src/depth/depth_normalize.cpp
+diff -ruN AeonSR-orig/src/depth/depth_normalize.cpp AeonSR-main/src/depth/depth_normalize.cpp
 --- AeonSR-orig/src/depth/depth_normalize.cpp	2026-11-28 04:44:12.329099506 +0000
 +++ AeonSR-main/src/depth/depth_normalize.cpp	2026-11-28 04:44:44.865991137 +0000
 @@ -29,6 +29,8 @@
@@ -273,3 +468,572 @@ diff -ru AeonSR-orig/src/depth/depth_normalize.cpp AeonSR-main/src/depth/depth_n
  
  	ID3D12DescriptorHeap *heaps[] = { heap_ };
  	cmd->SetDescriptorHeaps(1, heaps);
+diff -ruN AeonSR-orig/src/post/motion_blur.cpp AeonSR-main/src/post/motion_blur.cpp
+--- AeonSR-orig/src/post/motion_blur.cpp	1970-01-01 00:00:00.000000000 +0000
++++ AeonSR-main/src/post/motion_blur.cpp	2026-11-28 22:37:48.713659791 +0000
+@@ -0,0 +1,565 @@
++#include "aeon_sr/post/motion_blur.hpp"
++
++#include "aeon_sr/core/com_release.hpp"
++#include "aeon_sr/core/diagnostics.hpp"
++#include "aeon_sr/core/dxgi_format_util.hpp"
++#include "aeon_sr/interop/blit_d3d12.hpp"
++#include "aeon_sr/interop/shader_cache.hpp"
++
++#include <d3dcompiler.h>
++
++#include <algorithm>
++#include <climits>
++#include <cmath>
++#include <cstring>
++#include <string>
++
++namespace aeon_sr {
++
++namespace {
++
++constexpr uint32_t kConstantCount = 16;
++constexpr uint32_t kSrvCount = 5;
++constexpr uint32_t kRingSlots = 64;
++// Must match kTile in the shader below.
++constexpr uint32_t kTilePx = 16;
++constexpr uint32_t kMaxSamples = 48;
++constexpr uint32_t kMinSamples = 4;
++constexpr DXGI_FORMAT kVelocityFormat = DXGI_FORMAT_R16G16_FLOAT;
++constexpr D3D12_RESOURCE_STATES kRest = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++constexpr D3D12_RESOURCE_STATES kPublishedSrv =
++	D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++
++// Motion blur in three passes, all pixel shaders (the engine's colour texture can be
++// rendered to but not written as a UAV):
++//   PSTile  - for every 16x16 tile of the picture, the strongest velocity inside it.
++//   PSNeigh - for every tile, the strongest velocity among it and its 8 neighbours. This
++//             is the direction a pixel next to a fast object has to look along.
++//   PSBlur  - for every pixel, samples along that direction. Each sample is weighted by
++//             whether its own blur reaches the pixel and by which of the two is in front
++//             (after McGuire et al., "A Reconstruction Filter for Plausible Motion Blur").
++// Velocities are in pixels of the final picture. The motion vectors are stored as a
++// fraction of the screen, so they are multiplied by the picture size.
++const char kBlurHlsl[] = R"(
++cbuffer C : register(b0)
++{
++	float2 size;
++	float2 inv_size;
++	float amount;
++	float samples;
++	float max_px;
++	float skip_vm;
++	float2 tiles;
++	float tile_px;
++	float have_depth;
++	float4 pad;
++};
++
++Texture2D<float4> t_color : register(t0);
++Texture2D<float2> t_motion : register(t1);
++Texture2D<float> t_depth : register(t2);
++Texture2D<float2> t_tile : register(t3);
++Texture2D<float2> t_neigh : register(t4);
++SamplerState lin : register(s0);
++SamplerState pnt : register(s1);
++
++static const int kTile = 16;
++
++struct VSOut
++{
++	float4 pos : SV_Position;
++	float2 uv : TEXCOORD0;
++};
++
++VSOut VSMain(uint id : SV_VertexID)
++{
++	VSOut o;
++	o.uv = float2((id << 1) & 2, id & 2);
++	o.pos = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
++	return o;
++}
++
++float depth_at(float2 uv)
++{
++	return have_depth > 0.5 ? t_depth.SampleLevel(pnt, uv, 0) : 0.5;
++}
++
++float2 velocity_px(float2 uv, float z)
++{
++	float2 r = t_motion.SampleLevel(pnt, uv, 0) * size;
++	if (!all(isfinite(r)))
++		r = float2(0.0, 0.0);
++	// Movement under about a pixel is measurement noise, not motion: fade it out so a
++	// still picture stays perfectly sharp.
++	float gate = smoothstep(0.4, 1.2, length(r));
++	float2 v = r * (amount * gate);
++	if (skip_vm > 0.5 && have_depth > 0.5 && z <= 0.00001)
++		v = float2(0.0, 0.0);
++	float l = length(v);
++	if (l > max_px)
++		v *= max_px / l;
++	return v;
++}
++
++float2 PSTile(VSOut i) : SV_Target
++{
++	float2 base = floor(i.pos.xy) * tile_px;
++	float2 best = float2(0.0, 0.0);
++	float best_l = 0.0;
++	[loop] for (int y = 0; y < kTile; ++y)
++	{
++		[loop] for (int x = 0; x < kTile; ++x)
++		{
++			float2 uv = (base + float2(x, y) + 0.5) * inv_size;
++			float2 v = velocity_px(uv, depth_at(uv));
++			float l = dot(v, v);
++			if (l > best_l)
++			{
++				best_l = l;
++				best = v;
++			}
++		}
++	}
++	return best;
++}
++
++float2 PSNeigh(VSOut i) : SV_Target
++{
++	int2 p = int2(i.pos.xy);
++	int2 hi = int2(tiles) - 1;
++	float2 best = float2(0.0, 0.0);
++	float best_l = 0.0;
++	[unroll] for (int y = -1; y <= 1; ++y)
++	{
++		[unroll] for (int x = -1; x <= 1; ++x)
++		{
++			int2 q = clamp(p + int2(x, y), int2(0, 0), hi);
++			float2 v = t_tile.Load(int3(q, 0));
++			float l = dot(v, v);
++			if (l > best_l)
++			{
++				best_l = l;
++				best = v;
++			}
++		}
++	}
++	return best;
++}
++
++float cone_w(float dist, float len)
++{
++	return saturate(1.0 - dist / max(0.5 * len, 0.5));
++}
++
++float cyl_w(float dist, float len)
++{
++	float r = max(0.5 * len, 0.5);
++	return 1.0 - smoothstep(0.95 * r, 1.05 * r, dist);
++}
++
++float grad_noise(float2 p)
++{
++	return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
++}
++
++float4 PSBlur(VSOut i) : SV_Target
++{
++	float2 px = i.pos.xy;
++	float2 uv = px * inv_size;
++	float4 c0 = t_color.SampleLevel(pnt, uv, 0);
++
++	int2 tp = min(int2(px / tile_px), int2(tiles) - 1);
++	float2 vn = t_neigh.Load(int3(tp, 0));
++	float ln = length(vn);
++	if (ln < 0.75)
++		return c0;
++
++	float zc = depth_at(uv);
++	float2 vc = velocity_px(uv, zc);
++	float lc = length(vc);
++	float uc = max(1.0 - zc, 0.000001);
++
++	float n = clamp(samples, 4.0, 48.0);
++	float jit = grad_noise(px) - 0.5;
++
++	float3 sum = c0.rgb;
++	float wsum = 1.0;
++	[loop] for (int s = 0; s < 48; ++s)
++	{
++		if (float(s) >= n)
++			break;
++		float t = (float(s) + 0.5 + jit) / n - 0.5;
++		float2 off = vn * t;
++		float2 uvy = uv + off * inv_size;
++		float dist = length(off);
++
++		float zy = depth_at(uvy);
++		float2 vy = velocity_px(uvy, zy);
++		float ly = length(vy);
++		float uy = max(1.0 - zy, 0.000001);
++
++		// uy / uc is how many times nearer the sample is than this pixel.
++		float r = uy / uc;
++		float front = saturate((r - 1.0) / 0.2);
++		float back = saturate((1.0 / r - 1.0) / 0.2);
++		float a = front * cone_w(dist, ly) + back * cone_w(dist, lc) + 2.0 * cyl_w(dist, ly) * cyl_w(dist, lc);
++
++		sum += t_color.SampleLevel(lin, uvy, 0).rgb * a;
++		wsum += a;
++	}
++	return float4(sum / wsum, c0.a);
++}
++)";
++
++ID3DBlob *compile(const char *entry, const char *target)
++{
++	ID3DBlob *err = nullptr;
++	ID3DBlob *const blob = shader_cache_compile(kBlurHlsl, sizeof(kBlurHlsl) - 1, "aeon_motion_blur", entry, target,
++		D3DCOMPILE_OPTIMIZATION_LEVEL3, &err);
++	if (blob == nullptr) {
++		std::wstring what = L"motion blur: shader " + std::wstring(entry, entry + std::strlen(entry)) +
++			L" did not compile";
++		if (err != nullptr) {
++			const char *text = static_cast<const char *>(err->GetBufferPointer());
++			what += L": " + std::wstring(text, text + std::strlen(text));
++			err->Release();
++		}
++		diag_error("blur", what);
++		return nullptr;
++	}
++	if (err != nullptr)
++		err->Release();
++	return blob;
++}
++
++void release_blob(void *&b) noexcept
++{
++	if (b != nullptr) {
++		static_cast<ID3DBlob *>(b)->Release();
++		b = nullptr;
++	}
++}
++
++void write_srv(ID3D12Device *device, D3D12_CPU_DESCRIPTOR_HANDLE at, ID3D12Resource *res, DXGI_FORMAT fmt)
++{
++	D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
++	sd.Format = res != nullptr ? fmt : DXGI_FORMAT_R8G8B8A8_UNORM;
++	sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++	sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++	sd.Texture2D.MipLevels = 1;
++	device->CreateShaderResourceView(res, &sd, at);
++}
++
++}
++
++bool MotionBlurD3D12::ensure_pipeline(ID3D12Device *device)
++{
++	if (root_ != nullptr && tile_pso_ != nullptr && neigh_pso_ != nullptr)
++		return true;
++	if (failed_ || device == nullptr)
++		return false;
++
++	D3D12_DESCRIPTOR_RANGE range{};
++	range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
++	range.NumDescriptors = kSrvCount;
++	range.BaseShaderRegister = 0;
++
++	D3D12_ROOT_PARAMETER rp[2]{};
++	rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++	rp[0].Constants.ShaderRegister = 0;
++	rp[0].Constants.Num32BitValues = kConstantCount;
++	rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++	rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++	rp[1].DescriptorTable.NumDescriptorRanges = 1;
++	rp[1].DescriptorTable.pDescriptorRanges = &range;
++	rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++
++	D3D12_STATIC_SAMPLER_DESC samp[2]{};
++	samp[0].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
++	samp[0].AddressU = samp[0].AddressV = samp[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
++	samp[0].MaxLOD = D3D12_FLOAT32_MAX;
++	samp[0].ShaderRegister = 0;
++	samp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++	samp[1] = samp[0];
++	samp[1].Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
++	samp[1].ShaderRegister = 1;
++
++	D3D12_ROOT_SIGNATURE_DESC rs{};
++	rs.NumParameters = 2;
++	rs.pParameters = rp;
++	rs.NumStaticSamplers = 2;
++	rs.pStaticSamplers = samp;
++
++	ID3DBlob *sig = nullptr, *sig_err = nullptr;
++	bool ok = SUCCEEDED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &sig_err));
++	safe_release(sig_err);
++	ok = ok && sig != nullptr && SUCCEEDED(device->CreateRootSignature(0, sig->GetBufferPointer(),
++		sig->GetBufferSize(), IID_PPV_ARGS(&root_)));
++	safe_release(sig);
++
++	ID3DBlob *vs = nullptr, *ps_tile = nullptr, *ps_neigh = nullptr, *ps_blur = nullptr;
++	if (ok) {
++		vs = compile("VSMain", "vs_5_0");
++		ps_tile = compile("PSTile", "ps_5_0");
++		ps_neigh = compile("PSNeigh", "ps_5_0");
++		ps_blur = compile("PSBlur", "ps_5_0");
++		ok = vs != nullptr && ps_tile != nullptr && ps_neigh != nullptr && ps_blur != nullptr;
++	}
++	if (ok) {
++		vs_ = vs;
++		ps_tile_ = ps_tile;
++		ps_neigh_ = ps_neigh;
++		ps_blur_ = ps_blur;
++		tile_pso_ = make_pso(device, ps_tile_, kVelocityFormat);
++		neigh_pso_ = make_pso(device, ps_neigh_, kVelocityFormat);
++		ok = tile_pso_ != nullptr && neigh_pso_ != nullptr;
++	} else {
++		safe_release(vs);
++		safe_release(ps_tile);
++		safe_release(ps_neigh);
++		safe_release(ps_blur);
++	}
++
++	D3D12_DESCRIPTOR_HEAP_DESC hd{};
++	hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
++	hd.NumDescriptors = kRingSlots * kSrvCount;
++	hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
++	ok = ok && SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srv_heap_)));
++	hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
++	hd.NumDescriptors = kRingSlots;
++	hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
++	ok = ok && SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtv_heap_)));
++	if (!ok) {
++		diag_error("blur", L"motion blur: its pipeline could not be made, the pass is switched off");
++		release();
++		failed_ = true;
++		return false;
++	}
++	srv_stride_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++	rtv_stride_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
++	return true;
++}
++
++ID3D12PipelineState *MotionBlurD3D12::make_pso(ID3D12Device *device, void *ps_blob, DXGI_FORMAT rtv)
++{
++	ID3DBlob *const vs = static_cast<ID3DBlob *>(vs_);
++	ID3DBlob *const ps = static_cast<ID3DBlob *>(ps_blob);
++	if (vs == nullptr || ps == nullptr || root_ == nullptr)
++		return nullptr;
++	D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
++	d.pRootSignature = root_;
++	d.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
++	d.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
++	d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
++	d.SampleMask = UINT_MAX;
++	d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
++	d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
++	d.RasterizerState.DepthClipEnable = TRUE;
++	d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++	d.NumRenderTargets = 1;
++	d.RTVFormats[0] = rtv;
++	d.SampleDesc.Count = 1;
++	ID3D12PipelineState *pso = nullptr;
++	if (FAILED(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso))))
++		return nullptr;
++	return pso;
++}
++
++ID3D12PipelineState *MotionBlurD3D12::blur_pso(ID3D12Device *device, DXGI_FORMAT rtv)
++{
++	BlurPso *free_slot = nullptr;
++	for (BlurPso &b : blur_) {
++		if (b.pso != nullptr && b.format == rtv)
++			return b.pso;
++		if (b.pso == nullptr && free_slot == nullptr)
++			free_slot = &b;
++	}
++	if (free_slot == nullptr)
++		return nullptr;
++	free_slot->pso = make_pso(device, ps_blur_, rtv);
++	if (free_slot->pso != nullptr)
++		free_slot->format = rtv;
++	return free_slot->pso;
++}
++
++bool MotionBlurD3D12::ensure_targets(ID3D12Device *device, ID3D12CommandQueue *queue, Gpu12Fence &fence,
++	const D3D12_RESOURCE_DESC &cd)
++{
++	const uint32_t w = static_cast<uint32_t>(cd.Width), h = cd.Height;
++	const bool same = format_ == cd.Format && w_ == w && h_ == h;
++	if (same && scratch_ != nullptr && tile_ != nullptr && neigh_ != nullptr)
++		return true;
++	if (same && targets_failed_)
++		return false;
++	if (scratch_ != nullptr || tile_ != nullptr || neigh_ != nullptr) {
++		fence.signal_and_wait(device, queue);
++		safe_release(scratch_);
++		safe_release(tile_);
++		safe_release(neigh_);
++	}
++	format_ = cd.Format;
++	w_ = w;
++	h_ = h;
++	tile_w_ = (w + kTilePx - 1u) / kTilePx;
++	tile_h_ = (h + kTilePx - 1u) / kTilePx;
++	targets_failed_ = !(create_tex12(device, w, h, cd.Format, false, kRest, &scratch_) &&
++		create_tex12(device, tile_w_, tile_h_, kVelocityFormat, false, kRest, &tile_) &&
++		create_tex12(device, tile_w_, tile_h_, kVelocityFormat, false, kRest, &neigh_));
++	if (targets_failed_) {
++		safe_release(scratch_);
++		safe_release(tile_);
++		safe_release(neigh_);
++		diag_error("blur", L"motion blur: its work textures could not be made");
++		return false;
++	}
++	return true;
++}
++
++bool MotionBlurD3D12::pass(ID3D12Device *device, ID3D12GraphicsCommandList *cmd, ID3D12PipelineState *pso,
++	ID3D12Resource *dst, DXGI_FORMAT dst_format, uint32_t dst_w, uint32_t dst_h,
++	ID3D12Resource *const (&srvs)[5], const DXGI_FORMAT (&formats)[5], const float *constants)
++{
++	if (pso == nullptr || dst == nullptr)
++		return false;
++	ring_ = (ring_ + 1u) % kRingSlots;
++	D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu = srv_heap_->GetCPUDescriptorHandleForHeapStart();
++	srv_cpu.ptr += static_cast<SIZE_T>(ring_) * kSrvCount * srv_stride_;
++	D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu = srv_heap_->GetGPUDescriptorHandleForHeapStart();
++	srv_gpu.ptr += static_cast<UINT64>(ring_) * kSrvCount * srv_stride_;
++	D3D12_CPU_DESCRIPTOR_HANDLE rtv_cpu = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
++	rtv_cpu.ptr += static_cast<SIZE_T>(ring_) * rtv_stride_;
++
++	D3D12_CPU_DESCRIPTOR_HANDLE h = srv_cpu;
++	for (uint32_t i = 0; i < kSrvCount; ++i) {
++		write_srv(device, h, srvs[i], formats[i]);
++		h.ptr += srv_stride_;
++	}
++	D3D12_RENDER_TARGET_VIEW_DESC rd{};
++	rd.Format = dst_format;
++	rd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
++	device->CreateRenderTargetView(dst, &rd, rtv_cpu);
++
++	const D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(dst_w), static_cast<float>(dst_h), 0.0f, 1.0f };
++	const D3D12_RECT sc{ 0, 0, static_cast<LONG>(dst_w), static_cast<LONG>(dst_h) };
++
++	cmd->SetGraphicsRootSignature(root_);
++	cmd->SetDescriptorHeaps(1, &srv_heap_);
++	cmd->SetGraphicsRoot32BitConstants(0, kConstantCount, constants, 0);
++	cmd->SetGraphicsRootDescriptorTable(1, srv_gpu);
++	cmd->OMSetRenderTargets(1, &rtv_cpu, FALSE, nullptr);
++	cmd->RSSetViewports(1, &vp);
++	cmd->RSSetScissorRects(1, &sc);
++	cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++	cmd->SetPipelineState(pso);
++	cmd->DrawInstanced(3, 1, 0, 0);
++	return true;
++}
++
++bool MotionBlurD3D12::apply(ID3D12Device *device, ID3D12CommandQueue *queue, Gpu12Fence &fence,
++	ID3D12GraphicsCommandList *cmd, ID3D12Resource *color, D3D12_RESOURCE_STATES color_state,
++	ID3D12Resource *motion, D3D12_RESOURCE_STATES motion_state,
++	ID3D12Resource *depth, D3D12_RESOURCE_STATES depth_state, const MotionBlurParams &params)
++{
++	if (failed_ || device == nullptr || cmd == nullptr || color == nullptr || motion == nullptr)
++		return false;
++	if (!(params.amount > 0.0f))
++		return false;
++
++	const D3D12_RESOURCE_DESC cd = color->GetDesc();
++	if (cd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || (cd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0 ||
++		cd.SampleDesc.Count != 1 || cd.Width == 0 || cd.Height == 0)
++		return false;
++	if (!ensure_pipeline(device) || !ensure_targets(device, queue, fence, cd))
++		return false;
++	const DXGI_FORMAT color_view = view_format_for(cd.Format);
++	ID3D12PipelineState *const blur = blur_pso(device, color_view);
++	if (blur == nullptr)
++		return false;
++
++	const bool have_depth = depth != nullptr;
++	const uint32_t samples = std::clamp(params.samples, kMinSamples, kMaxSamples);
++
++	float c[kConstantCount]{};
++	c[0] = static_cast<float>(w_);
++	c[1] = static_cast<float>(h_);
++	c[2] = 1.0f / static_cast<float>(w_);
++	c[3] = 1.0f / static_cast<float>(h_);
++	c[4] = params.amount;
++	c[5] = static_cast<float>(samples);
++	c[6] = std::max(params.max_px, 1.0f);
++	c[7] = params.skip_viewmodel ? 1.0f : 0.0f;
++	c[8] = static_cast<float>(tile_w_);
++	c[9] = static_cast<float>(tile_h_);
++	c[10] = static_cast<float>(kTilePx);
++	c[11] = have_depth ? 1.0f : 0.0f;
++
++	const DXGI_FORMAT motion_view = view_format_for(motion->GetDesc().Format);
++	const DXGI_FORMAT depth_view = have_depth ? view_format_for(depth->GetDesc().Format) : DXGI_FORMAT_R32_FLOAT;
++
++	barrier12(cmd, motion, motion_state, kPublishedSrv);
++	if (have_depth)
++		barrier12(cmd, depth, depth_state, kPublishedSrv);
++
++	barrier12(cmd, color, color_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
++	barrier12(cmd, scratch_, kRest, D3D12_RESOURCE_STATE_COPY_DEST);
++	cmd->CopyResource(scratch_, color);
++	barrier12(cmd, scratch_, D3D12_RESOURCE_STATE_COPY_DEST, kRest);
++
++	ID3D12Resource *const none = nullptr;
++	const DXGI_FORMAT unused = DXGI_FORMAT_R8G8B8A8_UNORM;
++
++	{
++		ID3D12Resource *const srvs[5] = { none, motion, have_depth ? depth : none, none, none };
++		const DXGI_FORMAT fmts[5] = { unused, motion_view, depth_view, unused, unused };
++		barrier12(cmd, tile_, kRest, D3D12_RESOURCE_STATE_RENDER_TARGET);
++		pass(device, cmd, tile_pso_, tile_, kVelocityFormat, tile_w_, tile_h_, srvs, fmts, c);
++		barrier12(cmd, tile_, D3D12_RESOURCE_STATE_RENDER_TARGET, kRest);
++	}
++	{
++		ID3D12Resource *const srvs[5] = { none, none, none, tile_, none };
++		const DXGI_FORMAT fmts[5] = { unused, unused, unused, kVelocityFormat, unused };
++		barrier12(cmd, neigh_, kRest, D3D12_RESOURCE_STATE_RENDER_TARGET);
++		pass(device, cmd, neigh_pso_, neigh_, kVelocityFormat, tile_w_, tile_h_, srvs, fmts, c);
++		barrier12(cmd, neigh_, D3D12_RESOURCE_STATE_RENDER_TARGET, kRest);
++	}
++
++	barrier12(cmd, color, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
++	{
++		ID3D12Resource *const srvs[5] = { scratch_, motion, have_depth ? depth : none, none, neigh_ };
++		const DXGI_FORMAT fmts[5] = { color_view, motion_view, depth_view, unused, kVelocityFormat };
++		pass(device, cmd, blur, color, color_view, w_, h_, srvs, fmts, c);
++	}
++	barrier12(cmd, color, D3D12_RESOURCE_STATE_RENDER_TARGET, color_state);
++
++	barrier12(cmd, motion, kPublishedSrv, motion_state);
++	if (have_depth)
++		barrier12(cmd, depth, kPublishedSrv, depth_state);
++	return true;
++}
++
++void MotionBlurD3D12::release() noexcept
++{
++	safe_release(tile_pso_);
++	safe_release(neigh_pso_);
++	for (BlurPso &b : blur_) {
++		safe_release(b.pso);
++		b.format = DXGI_FORMAT_UNKNOWN;
++	}
++	safe_release(root_);
++	release_blob(vs_);
++	release_blob(ps_tile_);
++	release_blob(ps_neigh_);
++	release_blob(ps_blur_);
++	safe_release(srv_heap_);
++	safe_release(rtv_heap_);
++	safe_release(scratch_);
++	safe_release(tile_);
++	safe_release(neigh_);
++	format_ = DXGI_FORMAT_UNKNOWN;
++	w_ = h_ = tile_w_ = tile_h_ = 0;
++	ring_ = 0;
++	targets_failed_ = false;
++	failed_ = false;
++}
++
++}
