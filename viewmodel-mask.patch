@@ -1,7 +1,19 @@
 diff -ru AeonSR-orig/include/aeon_sr/core/settings.hpp AeonSR-main/include/aeon_sr/core/settings.hpp
 --- AeonSR-orig/include/aeon_sr/core/settings.hpp	2026-11-28 04:44:12.317405013 +0000
-+++ AeonSR-main/include/aeon_sr/core/settings.hpp	2026-11-28 04:44:31.452462029 +0000
-@@ -305,6 +305,17 @@
++++ AeonSR-main/include/aeon_sr/core/settings.hpp	2026-11-28 20:56:31.339894969 +0000
+@@ -242,6 +242,11 @@
+ 	unsigned int report_key = 0;
+ 	std::string flight_fault;
+ 	bool keep_interface = true;
++
++	// Motion estimation quality. false = High (the original behaviour), true = Balanced:
++	// fewer search iterations, a smaller search radius and fewer comparison samples per
++	// pixel. Cheaper on the GPU, but fast camera movement may be tracked less well.
++	bool flow_balanced = false;
+ 	bool force_system_memory = false;
+ 
+ #if AEONSR_FRAME_GENERATION
+@@ -305,6 +310,17 @@
  	bool verbose_log = false;
  
  	unsigned int debug_view = 0;
@@ -59,7 +71,7 @@ diff -ru AeonSR-orig/include/aeon_sr/depth/depth_normalize.hpp AeonSR-main/inclu
  	ID3D12Device *device_ = nullptr;
 diff -ru AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
 --- AeonSR-orig/src/core/app.cpp	2026-11-28 04:44:12.325338204 +0000
-+++ AeonSR-main/src/core/app.cpp	2026-11-28 04:44:44.867033419 +0000
++++ AeonSR-main/src/core/app.cpp	2026-11-28 20:56:31.341937890 +0000
 @@ -1257,8 +1257,15 @@
  		? drawn.y * static_cast<float>(src_desc.Height) / static_cast<float>(inputs.height) : 0.0f;
  	const FrameValidRect band = frame_valid_rect(sx, sy, static_cast<uint32_t>(src_desc.Width), src_desc.Height,
@@ -77,13 +89,32 @@ diff -ru AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  		depth_failed_ = true;
  		return;
  	}
+@@ -1392,7 +1399,9 @@
+ 	ID3D12Resource *const depth12 = inputs.depth_provider == DepthProvider::Normalized
+ 		? inputs.engine.depth : nullptr;
+ 
+-	const OpticalFlowD3D12::Quality quality = OpticalFlowD3D12::Quality::High;
++	const OpticalFlowD3D12::Quality quality = settings_.flow_balanced
++		? OpticalFlowD3D12::Quality::Balanced
++		: OpticalFlowD3D12::Quality::High;
+ 
+ 	flow_.set_depth_logarithmic(depth_how_.logarithmic);
+ 	flow_.set_depth_from_motion(want_depth_from_motion(settings_.depth_from_motion,
 diff -ru AeonSR-orig/src/core/panel.cpp AeonSR-main/src/core/panel.cpp
 --- AeonSR-orig/src/core/panel.cpp	2026-11-28 04:44:12.328402104 +0000
-+++ AeonSR-main/src/core/panel.cpp	2026-11-28 04:44:55.083817010 +0000
-@@ -1411,6 +1411,38 @@
++++ AeonSR-main/src/core/panel.cpp	2026-11-28 20:56:31.342739587 +0000
+@@ -1411,6 +1411,46 @@
  			technical_hint(state.debug_view_note);
  	}
  
++	ui::subsection("Performance");
++	if (ui::toggle("Lighter motion estimation (Balanced)", &settings.flow_balanced)) {
++		actions.invalidate_history = true;
++		actions.persist = true;
++	}
++	hint("Uses fewer search steps over a smaller area for the motion estimate, which costs less GPU time. "
++		"Fast camera turns may be tracked a little less well. Off = the original, heavier setting.");
++
 +	ui::subsection("Viewmodel (first-person weapon)");
 +	if (ui::toggle("Mask the weapon from motion estimation", &settings.viewmodel_mask)) {
 +		actions.invalidate_history = true;
@@ -121,7 +152,7 @@ diff -ru AeonSR-orig/src/core/panel.cpp AeonSR-main/src/core/panel.cpp
  	note("NVIDIA, NVIDIA RTX and GeForce RTX are trademarks of NVIDIA Corporation.");
 diff -ru AeonSR-orig/src/core/settings.cpp AeonSR-main/src/core/settings.cpp
 --- AeonSR-orig/src/core/settings.cpp	2026-11-28 04:44:12.328860099 +0000
-+++ AeonSR-main/src/core/settings.cpp	2026-11-28 04:44:44.864031739 +0000
++++ AeonSR-main/src/core/settings.cpp	2026-11-28 20:56:31.340902522 +0000
 @@ -318,6 +318,13 @@
  	return std::clamp(v, 0.0f, kSharpnessMax);
  }
@@ -149,7 +180,23 @@ diff -ru AeonSR-orig/src/core/settings.cpp AeonSR-main/src/core/settings.cpp
  		else if (key == "DepthFromMotion") out.depth_from_motion = parse_bool(val);
  		else if (key == "UpscalerCapture") out.upscaler_capture = parse_bool(val);
  		else if (key == "ScopeCapture") out.scope_capture = parse_bool(val);
-@@ -642,6 +655,12 @@
+@@ -470,6 +483,7 @@
+ 		}
+ 		else if (key == "FlightFault") out.flight_fault = val;
+ 		else if (key == "KeepInterface") out.keep_interface = parse_bool(val);
++		else if (key == "FlowBalanced") out.flow_balanced = parse_bool(val);
+ 		else if (key == "ForceSystemMemory") out.force_system_memory = parse_bool(val);
+ #if AEONSR_FRAME_GENERATION
+ 		else if (key == "FrameGeneration") out.frame_generation = parse_bool(val);
+@@ -609,6 +623,7 @@
+ 	if (!in.flight_fault.empty())
+ 		out << "FlightFault=" << in.flight_fault << "\n";
+ 	out << "KeepInterface=" << (in.keep_interface ? 1 : 0) << "\n";
++	out << "FlowBalanced=" << (in.flow_balanced ? 1 : 0) << "\n";
+ 	out << "ForceSystemMemory=" << (in.force_system_memory ? 1 : 0) << "\n";
+ #if AEONSR_FRAME_GENERATION
+ 	out << "FrameGeneration=" << (in.frame_generation ? 1 : 0) << "\n";
+@@ -642,6 +657,12 @@
  	out << "DebugInfo=" << (in.debug_info ? 1 : 0) << "\n";
  	out << "VerboseLog=" << (in.verbose_log ? 1 : 0) << "\n";
  	out << "DebugView=" << (in.debug_view < kDebugViewCount ? in.debug_view : 0u) << "\n";
