@@ -1,0 +1,228 @@
+diff -ru AeonSR-orig/include/aeon_sr/core/settings.hpp AeonSR-main/include/aeon_sr/core/settings.hpp
+--- AeonSR-orig/include/aeon_sr/core/settings.hpp	2026-11-28 04:44:12.317405013 +0000
++++ AeonSR-main/include/aeon_sr/core/settings.hpp	2026-11-28 04:44:31.452462029 +0000
+@@ -305,6 +305,17 @@
+ 	bool verbose_log = false;
+ 
+ 	unsigned int debug_view = 0;
++
++	// Viewmodel (first-person weapon) mask for the motion estimator. When on, pixels
++	// inside the rectangle (screen fractions, 0,0 = top left) whose normalised depth is
++	// below viewmodel_depth_cut (0 = ignore depth, the whole rectangle counts) are written
++	// as the nearest possible depth, so the camera-motion fit leaves them out.
++	bool viewmodel_mask = false;
++	float viewmodel_depth_cut = 0.0f;
++	float viewmodel_x0 = 0.45f;
++	float viewmodel_y0 = 0.35f;
++	float viewmodel_x1 = 1.0f;
++	float viewmodel_y1 = 1.0f;
+ };
+ 
+ void load_settings(Settings &out, const std::wstring &ini_path);
+diff -ru AeonSR-orig/include/aeon_sr/depth/depth_normalize.hpp AeonSR-main/include/aeon_sr/depth/depth_normalize.hpp
+--- AeonSR-orig/include/aeon_sr/depth/depth_normalize.hpp	2026-11-28 04:44:12.317664415 +0000
++++ AeonSR-main/include/aeon_sr/depth/depth_normalize.hpp	2026-11-28 04:44:44.864936273 +0000
+@@ -10,6 +10,16 @@
+ 
+ namespace aeon_sr {
+ 
++// Screen-space "viewmodel" mask applied while the depth is normalised. Inside the
++// rectangle (fractions of the screen, 0,0 = top left), pixels whose normalised depth
++// (0 = nearest, 1 = farthest) is below depth_cut are written as 0 (nearest possible).
++// depth_cut <= 0 means every pixel in the rectangle counts.
++struct ViewmodelMask {
++	bool on = false;
++	float depth_cut = 0.0f;
++	float x0 = 0.0f, y0 = 0.0f, x1 = 1.0f, y1 = 1.0f;
++};
++
+ class DepthNormalizeD3D12 {
+ public:
+ 	~DepthNormalizeD3D12();
+@@ -18,7 +28,7 @@
+ 
+ 	bool record(ID3D12GraphicsCommandList *cmd, ID3D12Resource *src,
+ 		D3D12_RESOURCE_STATES src_state, const DepthConvention &how, std::wstring *error,
+-		const float *valid_uv = nullptr);
++		const float *valid_uv = nullptr, const ViewmodelMask *viewmodel = nullptr);
+ 
+ 	void release();
+ 	void release_texture();
+@@ -42,6 +52,8 @@
+ 		float multiplier, x_scale, y_scale, x_offset;
+ 		float y_offset, pad0, pad1, pad2;
+ 		float valid[4];
++		float vm_rect[4];
++		float vm_enabled, vm_cut, vm_pad0, vm_pad1;
+ 	};
+ 
+ 	ID3D12Device *device_ = nullptr;
+diff -ru AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
+--- AeonSR-orig/src/core/app.cpp	2026-11-28 04:44:12.325338204 +0000
++++ AeonSR-main/src/core/app.cpp	2026-11-28 04:44:44.867033419 +0000
+@@ -1257,8 +1257,15 @@
+ 		? drawn.y * static_cast<float>(src_desc.Height) / static_cast<float>(inputs.height) : 0.0f;
+ 	const FrameValidRect band = frame_valid_rect(sx, sy, static_cast<uint32_t>(src_desc.Width), src_desc.Height,
+ 		viewport_clip());
++	ViewmodelMask viewmodel;
++	viewmodel.on = settings_.viewmodel_mask;
++	viewmodel.depth_cut = settings_.viewmodel_depth_cut;
++	viewmodel.x0 = settings_.viewmodel_x0;
++	viewmodel.y0 = settings_.viewmodel_y0;
++	viewmodel.x1 = settings_.viewmodel_x1;
++	viewmodel.y1 = settings_.viewmodel_y1;
+ 	if (!depth_.record(cmd12, inputs.engine.depth, inputs.engine.depth_state, how, &error,
+-			band.any ? band.uv : nullptr)) {
++			band.any ? band.uv : nullptr, &viewmodel)) {
+ 		depth_failed_ = true;
+ 		return;
+ 	}
+diff -ru AeonSR-orig/src/core/panel.cpp AeonSR-main/src/core/panel.cpp
+--- AeonSR-orig/src/core/panel.cpp	2026-11-28 04:44:12.328402104 +0000
++++ AeonSR-main/src/core/panel.cpp	2026-11-28 04:44:55.083817010 +0000
+@@ -1411,6 +1411,38 @@
+ 			technical_hint(state.debug_view_note);
+ 	}
+ 
++	ui::subsection("Viewmodel (first-person weapon)");
++	if (ui::toggle("Mask the weapon from motion estimation", &settings.viewmodel_mask)) {
++		actions.invalidate_history = true;
++		actions.persist = true;
++	}
++	hint("Writes the chosen screen region as 'nearest possible' depth, so the camera-motion fit ignores "
++		"the weapon. Switch the Depth debug view on above to see the region as black. Pixels in the region "
++		"keep their own measured motion instead of the camera's.");
++	{
++		const ui::Dim dim(!settings.viewmodel_mask);
++		ui::slider_float("Depth cutoff", &settings.viewmodel_depth_cut, 0.0f, 1.0f, "%.2f",
++			ImGuiSliderFlags_AlwaysClamp);
++		hint("0 = the whole region counts as weapon. Above 0 = only pixels in the region whose depth value "
++			"(0 near, 1 far, as the Depth debug view shows it) is below this count as weapon.");
++		if (ImGui::IsItemDeactivatedAfterEdit())
++			actions.persist = true;
++		ui::slider_float("Region left", &settings.viewmodel_x0, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
++		if (ImGui::IsItemDeactivatedAfterEdit())
++			actions.persist = true;
++		ui::slider_float("Region top", &settings.viewmodel_y0, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
++		if (ImGui::IsItemDeactivatedAfterEdit())
++			actions.persist = true;
++		ui::slider_float("Region right", &settings.viewmodel_x1, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
++		if (ImGui::IsItemDeactivatedAfterEdit())
++			actions.persist = true;
++		ui::slider_float("Region bottom", &settings.viewmodel_y1, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
++		hint("The region is a rectangle in screen fractions (0,0 is the top left). Right must be larger than "
++			"left and bottom larger than top, or nothing is masked.");
++		if (ImGui::IsItemDeactivatedAfterEdit())
++			actions.persist = true;
++	}
++
+ 	ui::subsection(TR(sub_about));
+ 	note("Powered by NVIDIA DLSS and the NVIDIA NGX SDK.");
+ 	note("NVIDIA, NVIDIA RTX and GeForce RTX are trademarks of NVIDIA Corporation.");
+diff -ru AeonSR-orig/src/core/settings.cpp AeonSR-main/src/core/settings.cpp
+--- AeonSR-orig/src/core/settings.cpp	2026-11-28 04:44:12.328860099 +0000
++++ AeonSR-main/src/core/settings.cpp	2026-11-28 04:44:44.864031739 +0000
+@@ -318,6 +318,13 @@
+ 	return std::clamp(v, 0.0f, kSharpnessMax);
+ }
+ 
++static float clamp_unit_setting(float v, float fallback) noexcept
++{
++	if (std::isnan(v))
++		return fallback;
++	return std::clamp(v, 0.0f, 1.0f);
++}
++
+ void load_settings(Settings &out, const std::wstring &ini_path)
+ {
+ 	out = Settings{};
+@@ -442,6 +449,12 @@
+ 		else if (key == "JitterTestedQuads") out.jitter_tested_quads = parse_bool(val);
+ 		else if (key == "JitterSceneQuads") out.jitter_scene_quads = parse_bool(val);
+ 		else if (key == "DepthRegrid") out.depth_regrid = parse_bool(val);
++		else if (key == "ViewmodelMask") out.viewmodel_mask = parse_bool(val);
++		else if (key == "ViewmodelDepthCut") out.viewmodel_depth_cut = clamp_unit_setting(static_cast<float>(std::atof(val.c_str())), 0.0f);
++		else if (key == "ViewmodelX0") out.viewmodel_x0 = clamp_unit_setting(static_cast<float>(std::atof(val.c_str())), 0.45f);
++		else if (key == "ViewmodelY0") out.viewmodel_y0 = clamp_unit_setting(static_cast<float>(std::atof(val.c_str())), 0.35f);
++		else if (key == "ViewmodelX1") out.viewmodel_x1 = clamp_unit_setting(static_cast<float>(std::atof(val.c_str())), 1.0f);
++		else if (key == "ViewmodelY1") out.viewmodel_y1 = clamp_unit_setting(static_cast<float>(std::atof(val.c_str())), 1.0f);
+ 		else if (key == "DepthFromMotion") out.depth_from_motion = parse_bool(val);
+ 		else if (key == "UpscalerCapture") out.upscaler_capture = parse_bool(val);
+ 		else if (key == "ScopeCapture") out.scope_capture = parse_bool(val);
+@@ -642,6 +655,12 @@
+ 	out << "DebugInfo=" << (in.debug_info ? 1 : 0) << "\n";
+ 	out << "VerboseLog=" << (in.verbose_log ? 1 : 0) << "\n";
+ 	out << "DebugView=" << (in.debug_view < kDebugViewCount ? in.debug_view : 0u) << "\n";
++	out << "ViewmodelMask=" << (in.viewmodel_mask ? 1 : 0) << "\n";
++	out << "ViewmodelDepthCut=" << clamp_unit_setting(in.viewmodel_depth_cut, 0.0f) << "\n";
++	out << "ViewmodelX0=" << clamp_unit_setting(in.viewmodel_x0, 0.45f) << "\n";
++	out << "ViewmodelY0=" << clamp_unit_setting(in.viewmodel_y0, 0.35f) << "\n";
++	out << "ViewmodelX1=" << clamp_unit_setting(in.viewmodel_x1, 1.0f) << "\n";
++	out << "ViewmodelY1=" << clamp_unit_setting(in.viewmodel_y1, 1.0f) << "\n";
+ }
+ 
+ }
+diff -ru AeonSR-orig/src/depth/depth_normalize.cpp AeonSR-main/src/depth/depth_normalize.cpp
+--- AeonSR-orig/src/depth/depth_normalize.cpp	2026-11-28 04:44:12.329099506 +0000
++++ AeonSR-main/src/depth/depth_normalize.cpp	2026-11-28 04:44:44.865991137 +0000
+@@ -29,6 +29,8 @@
+ 	float  y_offset;
+ 	float3 pad;
+ 	float4 valid;
++	float4 vm_rect;
++	float4 vm_params;
+ };
+ 
+ Texture2D<float>    Src : register(t0);
+@@ -42,6 +44,7 @@
+ 		return;
+ 
+ 	float2 uv = (float2(id.xy) + 0.5) * inv_dst;
++	const float2 screen_uv = uv;
+ 	if (valid.z > valid.x)
+ 		uv = clamp(uv, valid.xy, valid.zw);
+ 	if (upside_down != 0u)
+@@ -62,7 +65,17 @@
+ 	if (reversed != 0u)
+ 		d = 1.0 - d;
+ 
+-	Out[id.xy] = saturate(d);
++	d = saturate(d);
++
++	if (vm_params.x > 0.5) {
++		const bool inside = screen_uv.x >= vm_rect.x && screen_uv.x <= vm_rect.z &&
++			screen_uv.y >= vm_rect.y && screen_uv.y <= vm_rect.w;
++		const bool near_enough = vm_params.y <= 0.0 || d < vm_params.y;
++		if (inside && near_enough)
++			d = 0.0;
++	}
++
++	Out[id.xy] = d;
+ }
+ )HLSL";
+ 
+@@ -236,7 +249,8 @@
+ }
+ 
+ bool DepthNormalizeD3D12::record(ID3D12GraphicsCommandList *cmd, ID3D12Resource *src,
+-	D3D12_RESOURCE_STATES src_state, const DepthConvention &how, std::wstring *error, const float *valid_uv)
++	D3D12_RESOURCE_STATES src_state, const DepthConvention &how, std::wstring *error, const float *valid_uv,
++	const ViewmodelMask *viewmodel)
+ {
+ 	if (cmd == nullptr || src == nullptr || !ready()) {
+ 		if (error != nullptr)
+@@ -309,6 +323,14 @@
+ 	c.y_offset = depth_y_offset(how, height_);
+ 	for (int i = 0; i < 4; ++i)
+ 		c.valid[i] = valid_uv != nullptr ? valid_uv[i] : 0.0f;
++	if (viewmodel != nullptr && viewmodel->on) {
++		c.vm_rect[0] = viewmodel->x0;
++		c.vm_rect[1] = viewmodel->y0;
++		c.vm_rect[2] = viewmodel->x1;
++		c.vm_rect[3] = viewmodel->y1;
++		c.vm_enabled = 1.0f;
++		c.vm_cut = viewmodel->depth_cut;
++	}
+ 
+ 	ID3D12DescriptorHeap *heaps[] = { heap_ };
+ 	cmd->SetDescriptorHeaps(1, heaps);
