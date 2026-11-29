@@ -11,16 +11,17 @@ diff -ruN AeonSR-orig/CMakeLists.txt AeonSR-main/CMakeLists.txt
    src/motion/guide_builder.cpp
 diff -ruN AeonSR-orig/include/aeon_sr/core/app.hpp AeonSR-main/include/aeon_sr/core/app.hpp
 --- AeonSR-orig/include/aeon_sr/core/app.hpp	2026-11-28 04:44:12.315548478 +0000
-+++ AeonSR-main/include/aeon_sr/core/app.hpp	2026-11-28 22:37:48.757305333 +0000
-@@ -42,6 +42,7 @@
++++ AeonSR-main/include/aeon_sr/core/app.hpp	2026-11-29 04:24:11.663247172 +0000
+@@ -42,6 +42,8 @@
  #include "aeon_sr/ngx/ngx_runtime.hpp"
  #include "aeon_sr/ngx/ngx_runtime_d3d12.hpp"
  #include "aeon_sr/depth/depth_normalize.hpp"
 +#include "aeon_sr/post/motion_blur.hpp"
++#include "aeon_sr/core/cpu_timings.hpp"
  #include "aeon_sr/motion/optical_flow.hpp"
  #include "aeon_sr/core/panel.hpp"
  #include "aeon_sr/jitter/scene_jitter_hooks.hpp"
-@@ -337,6 +338,7 @@
+@@ -337,6 +339,7 @@
  	ViewportClip viewport_clip() const noexcept;
  	FrameShiftD3D12 frame_shift_;
  	HudRestoreD3D12 hud_restore_;
@@ -28,6 +29,141 @@ diff -ruN AeonSR-orig/include/aeon_sr/core/app.hpp AeonSR-main/include/aeon_sr/c
  	FrameObserverD3D12 observer_;
  	bool observed_ = false;
  	PictureHold picture_hold_;
+@@ -518,6 +521,7 @@
+ 	LoadProcess read_load_process() const;
+ 	LoadKept load_kept();
+ 	LoadWindow load_;
++	CpuTimings cpu_;
+ 	uintptr_t load_runtime_ = 0;
+ 	double load_last_ms_ = -1.0;
+ 	void write_report(const PanelState &state, bool to_clipboard);
+diff -ruN AeonSR-orig/include/aeon_sr/core/cpu_timings.hpp AeonSR-main/include/aeon_sr/core/cpu_timings.hpp
+--- AeonSR-orig/include/aeon_sr/core/cpu_timings.hpp	1970-01-01 00:00:00.000000000 +0000
++++ AeonSR-main/include/aeon_sr/core/cpu_timings.hpp	2026-11-29 04:24:11.627839209 +0000
+@@ -0,0 +1,123 @@
++#pragma once
++
++#include <Windows.h>
++
++#include <cstdint>
++#include <cwchar>
++#include <string>
++
++namespace aeon_sr {
++
++// Wall-clock time Aeon SR spends on the game's present thread, split by phase of a frame,
++// averaged and reported once a minute next to the "load" line. It is always on: it costs a
++// few clock reads per frame.
++//
++// lap(b) adds the time since the previous lap point to bucket b, so the laps tile one frame
++// from begin_frame() to the last lap. add() and Nested put time into a bucket on the side,
++// for work that is already inside a lap (the helper round trip and the blur are both part of
++// "engine").
++class CpuTimings {
++public:
++	enum class Bucket : uint32_t {
++		Prelude,
++		BridgeIn,
++		Setup,
++		Depth,
++		Flow,
++		Plan,
++		Engine,
++		Host,
++		Blur,
++		Finish,
++		Tail,
++		Count
++	};
++
++	static double now_ms() noexcept
++	{
++		static const double ms_per_tick = [] {
++			LARGE_INTEGER f{};
++			QueryPerformanceFrequency(&f);
++			return f.QuadPart != 0 ? 1000.0 / static_cast<double>(f.QuadPart) : 0.0;
++		}();
++		LARGE_INTEGER t{};
++		QueryPerformanceCounter(&t);
++		return static_cast<double>(t.QuadPart) * ms_per_tick;
++	}
++
++	void begin_frame() noexcept { last_ = now_ms(); }
++
++	void lap(Bucket b) noexcept
++	{
++		const double t = now_ms();
++		add(b, t - last_);
++		last_ = t;
++		if (b == Bucket::BridgeIn)
++			++frames_;
++	}
++
++	void add(Bucket b, double ms) noexcept
++	{
++		// A stale lap point (a call outside a frame) would add an absurd span: ignore it.
++		if (ms > 0.0 && ms < 1000.0)
++			sum_[static_cast<uint32_t>(b)] += ms;
++	}
++
++	struct EndLap {
++		EndLap(CpuTimings &c, Bucket b) noexcept : c_(c), b_(b) {}
++		~EndLap() { c_.lap(b_); }
++		EndLap(const EndLap &) = delete;
++		EndLap &operator=(const EndLap &) = delete;
++
++	private:
++		CpuTimings &c_;
++		Bucket b_;
++	};
++
++	struct Nested {
++		Nested(CpuTimings &c, Bucket b) noexcept : c_(c), b_(b), t0_(now_ms()) {}
++		~Nested() { c_.add(b_, now_ms() - t0_); }
++		Nested(const Nested &) = delete;
++		Nested &operator=(const Nested &) = delete;
++
++	private:
++		CpuTimings &c_;
++		Bucket b_;
++		double t0_;
++	};
++
++	// Builds the report line and starts a new window. False when no frame was counted.
++	bool take(std::wstring *line)
++	{
++		const uint32_t frames = frames_;
++		double ms[kCount];
++		for (uint32_t i = 0; i < kCount; ++i)
++			ms[i] = frames != 0 ? sum_[i] / static_cast<double>(frames) : 0.0;
++		for (double &s : sum_)
++			s = 0.0;
++		frames_ = 0;
++		if (frames == 0 || line == nullptr)
++			return false;
++		auto at = [&ms](Bucket b) { return ms[static_cast<uint32_t>(b)]; };
++		const double total = at(Bucket::Prelude) + at(Bucket::BridgeIn) + at(Bucket::Setup) + at(Bucket::Depth) +
++			at(Bucket::Flow) + at(Bucket::Plan) + at(Bucket::Engine) + at(Bucket::Finish) + at(Bucket::Tail);
++		wchar_t buf[768];
++		std::swprintf(buf, sizeof(buf) / sizeof(buf[0]),
++			L"cpu: %u frames, %.2f ms a frame on the present thread, of which: before the bridge %.2f, "
++			L"copy in %.2f, setup %.2f, depth %.2f, motion %.2f, planning %.2f, engine work %.2f "
++			L"(helper round trip %.2f, motion blur %.2f), copy out and finish %.2f, after %.2f",
++			frames, total, at(Bucket::Prelude), at(Bucket::BridgeIn), at(Bucket::Setup), at(Bucket::Depth),
++			at(Bucket::Flow), at(Bucket::Plan), at(Bucket::Engine), at(Bucket::Host), at(Bucket::Blur),
++			at(Bucket::Finish), at(Bucket::Tail));
++		*line = buf;
++		return true;
++	}
++
++private:
++	static constexpr uint32_t kCount = static_cast<uint32_t>(Bucket::Count);
++	double sum_[kCount] = {};
++	double last_ = 0.0;
++	uint32_t frames_ = 0;
++};
++
++}
 diff -ruN AeonSR-orig/include/aeon_sr/core/settings.hpp AeonSR-main/include/aeon_sr/core/settings.hpp
 --- AeonSR-orig/include/aeon_sr/core/settings.hpp	2026-11-28 04:44:12.317405013 +0000
 +++ AeonSR-main/include/aeon_sr/core/settings.hpp	2026-11-28 22:37:48.755268557 +0000
@@ -106,6 +242,17 @@ diff -ruN AeonSR-orig/include/aeon_sr/depth/depth_normalize.hpp AeonSR-main/incl
  	};
  
  	ID3D12Device *device_ = nullptr;
+diff -ruN AeonSR-orig/include/aeon_sr/interop/gpu12.hpp AeonSR-main/include/aeon_sr/interop/gpu12.hpp
+--- AeonSR-orig/include/aeon_sr/interop/gpu12.hpp	2026-11-28 04:44:12.320605205 +0000
++++ AeonSR-main/include/aeon_sr/interop/gpu12.hpp	2026-11-29 04:24:11.663590656 +0000
+@@ -59,6 +59,7 @@
+ 		Clear,
+ 		Register,
+ 		ObserveEnd,
++		Blur,
+ 		Count
+ 	};
+ 	static const char *label(Stage s) noexcept;
 diff -ruN AeonSR-orig/include/aeon_sr/post/motion_blur.hpp AeonSR-main/include/aeon_sr/post/motion_blur.hpp
 --- AeonSR-orig/include/aeon_sr/post/motion_blur.hpp	1970-01-01 00:00:00.000000000 +0000
 +++ AeonSR-main/include/aeon_sr/post/motion_blur.hpp	2026-11-28 22:36:15.215753607 +0000
@@ -190,8 +337,17 @@ diff -ruN AeonSR-orig/include/aeon_sr/post/motion_blur.hpp AeonSR-main/include/a
 +}
 diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
 --- AeonSR-orig/src/core/app.cpp	2026-11-28 04:44:12.325338204 +0000
-+++ AeonSR-main/src/core/app.cpp	2026-11-28 22:37:48.759879893 +0000
-@@ -531,6 +531,19 @@
++++ AeonSR-main/src/core/app.cpp	2026-11-29 04:24:35.694659449 +0000
+@@ -507,6 +507,8 @@
+ void App::run_engine_work(reshade::api::effect_runtime *runtime, const FrameInputs &inputs,
+ 	const FramePlan &plan, UpscalerBackend *backend, const UpscalerParams &params)
+ {
++	cpu_.lap(CpuTimings::Bucket::Plan);
++	const CpuTimings::EndLap engine_lap(cpu_, CpuTimings::Bucket::Engine);
+ 	scope_list_lost_ = false;
+ 	interface_restored_ = false;
+ 	bool registered = false;
+@@ -531,6 +533,21 @@
  	probe_scene_ = nullptr;
  	hud_detected_ = false;
  	interface_split_ = false;
@@ -203,6 +359,8 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
 +		blur.max_px = settings_.motion_blur_max_px;
 +		blur.skip_viewmodel = settings_.motion_blur_keep_weapon && settings_.viewmodel_mask;
 +		engine_journal_note(L"motion blur");
++		const StageScope blur_gpu_time(stage_times_, StageTimings::Stage::Blur, inputs);
++		const CpuTimings::Nested blur_cpu_time(cpu_, CpuTimings::Bucket::Blur);
 +		(void)motion_blur_.apply(inputs.engine.device, inputs.engine.queue, frame_shift_fence_, inputs.engine.cmd,
 +			inputs.engine.color, inputs.engine.color_state, inputs.engine.motion, inputs.engine.motion_state,
 +			inputs.depth_provider == DepthProvider::Normalized ? inputs.engine.depth : nullptr,
@@ -211,7 +369,15 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  	const FrameInputs &shown = game_scale_.active && game_scale_.done ? game_scale_shown_ : inputs;
  	debug_view_.apply(settings_.debug_view, shown, depth_how_);
  	if (upscaler_capture_.scope_recording() && !scope_list_lost_)
-@@ -1257,8 +1270,15 @@
+@@ -842,6 +859,7 @@
+ 	const FramePlan &plan, UpscalerBackend *backend, const UpscalerParams &params,
+ 	bool neural_here, bool upscaled_here)
+ {
++	const CpuTimings::Nested host_time(cpu_, CpuTimings::Bucket::Host);
+ 	const BackendChoice choice = choice_of(backend);
+ 
+ 	RemoteEngine::Request rq;
+@@ -1257,8 +1275,15 @@
  		? drawn.y * static_cast<float>(src_desc.Height) / static_cast<float>(inputs.height) : 0.0f;
  	const FrameValidRect band = frame_valid_rect(sx, sy, static_cast<uint32_t>(src_desc.Width), src_desc.Height,
  		viewport_clip());
@@ -228,7 +394,7 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  		depth_failed_ = true;
  		return;
  	}
-@@ -1392,7 +1412,9 @@
+@@ -1392,7 +1417,9 @@
  	ID3D12Resource *const depth12 = inputs.depth_provider == DepthProvider::Normalized
  		? inputs.engine.depth : nullptr;
  
@@ -239,7 +405,7 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  
  	flow_.set_depth_logarithmic(depth_how_.logarithmic);
  	flow_.set_depth_from_motion(want_depth_from_motion(settings_.depth_from_motion,
-@@ -2245,6 +2267,7 @@
+@@ -2245,6 +2272,7 @@
  	release_game_scale();
  	frame_shift_fence_.release();
  	hud_restore_.release();
@@ -247,6 +413,68 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  	observer_.release();
  #if AEONSR_FRAME_GENERATION
  	framegen_.engine_gone();
+@@ -2774,6 +2802,11 @@
+ 		break;
+ 	case LoadWindow::Step::Due:
+ 		diag_info("load", load_.take(now, read_load_process(), load_kept()));
++		{
++			std::wstring cpu_line;
++			if (cpu_.take(&cpu_line))
++				diag_info("cpu", cpu_line);
++		}
+ 		break;
+ 	}
+ }
+@@ -3460,6 +3493,7 @@
+ 	if (parked_device_.load() != nullptr)
+ 		return;
+ 	const LoadScope load_time(load_);
++	cpu_.begin_frame();
+ 
+ 	{
+ 		RuntimeJitterCounts counts(runtime);
+@@ -3664,7 +3698,9 @@
+ 		}
+ 	}
+ 	BridgeFrame bframe;
++	cpu_.lap(CpuTimings::Bucket::Prelude);
+ 	const BridgeStep step = bridge_->begin(runtime, cmd_list, bin, bframe);
++	cpu_.lap(CpuTimings::Bucket::BridgeIn);
+ 	latency_bridged_ = step == BridgeStep::Ok;
+ 	if (step != BridgeStep::Ok) {
+ 		const std::wstring why = std::wstring(L"the frame could not be carried to the engine "
+@@ -3759,14 +3795,17 @@
+ 		upscaler_capture_.scope_copy(ScopePlane::Mask, inputs.engine.device, inputs.engine.cmd, hud_restore_.mask(),
+ 			HudRestoreD3D12::kMaskState);
+ 
++	cpu_.lap(CpuTimings::Bucket::Setup);
+ 	refresh_depth_convention(runtime);
+ 	{
+ 		const StageScope depth_time(stage_times_, StageTimings::Stage::Depth, inputs);
+ 		normalize_depth(inputs);
+ 	}
++	cpu_.lap(CpuTimings::Bucket::Depth);
+ 	update_native_dlss();
+ 	update_ngx_layers();
+ 	run_internal_flow(runtime, inputs);
++	cpu_.lap(CpuTimings::Bucket::Flow);
+ 	if (hud_detected_ && inputs.have_motion_vectors && inputs.engine.motion != nullptr) {
+ 		const StageScope clear_time(stage_times_, StageTimings::Stage::Clear, inputs);
+ 		(void)hud_restore_.clear_motion(inputs.engine.device, inputs.engine.cmd, inputs.engine.motion,
+@@ -3912,11 +3951,13 @@
+ 		history_.last_motion_px = motion_px;
+ 
+ 	note_state();
++	cpu_.lap(CpuTimings::Bucket::Tail);
+ }
+ 
+ bool App::finish_frame(reshade::api::effect_runtime *runtime,
+ 	reshade::api::command_list *cmd_list, const FrameInputs &inputs)
+ {
++	const CpuTimings::EndLap finish_lap(cpu_, CpuTimings::Bucket::Finish);
+ 	if (bridge_ == nullptr || !inputs.engine.ready())
+ 		return false;
+ 	stage_times_.end(StageTimings::Stage::Total, inputs.engine.cmd);
 diff -ruN AeonSR-orig/src/core/panel.cpp AeonSR-main/src/core/panel.cpp
 --- AeonSR-orig/src/core/panel.cpp	2026-11-28 04:44:12.328402104 +0000
 +++ AeonSR-main/src/core/panel.cpp	2026-11-28 22:37:48.760496962 +0000
@@ -468,10 +696,21 @@ diff -ruN AeonSR-orig/src/depth/depth_normalize.cpp AeonSR-main/src/depth/depth_
  
  	ID3D12DescriptorHeap *heaps[] = { heap_ };
  	cmd->SetDescriptorHeaps(1, heaps);
+diff -ruN AeonSR-orig/src/interop/gpu12.cpp AeonSR-main/src/interop/gpu12.cpp
+--- AeonSR-orig/src/interop/gpu12.cpp	2026-11-28 04:44:12.332597132 +0000
++++ AeonSR-main/src/interop/gpu12.cpp	2026-11-29 04:24:11.663849630 +0000
+@@ -216,6 +216,7 @@
+ 	case Stage::Clear: return "clear motion";
+ 	case Stage::Register: return "register";
+ 	case Stage::ObserveEnd: return "observe end";
++	case Stage::Blur: return "motion blur";
+ 	case Stage::Count: break;
+ 	}
+ 	return "?";
 diff -ruN AeonSR-orig/src/post/motion_blur.cpp AeonSR-main/src/post/motion_blur.cpp
 --- AeonSR-orig/src/post/motion_blur.cpp	1970-01-01 00:00:00.000000000 +0000
-+++ AeonSR-main/src/post/motion_blur.cpp	2026-11-28 22:37:48.713659791 +0000
-@@ -0,0 +1,565 @@
++++ AeonSR-main/src/post/motion_blur.cpp	2026-11-29 04:24:47.668858832 +0000
+@@ -0,0 +1,569 @@
 +#include "aeon_sr/post/motion_blur.hpp"
 +
 +#include "aeon_sr/core/com_release.hpp"
@@ -580,11 +819,13 @@ diff -ruN AeonSR-orig/src/post/motion_blur.cpp AeonSR-main/src/post/motion_blur.
 +	float2 base = floor(i.pos.xy) * tile_px;
 +	float2 best = float2(0.0, 0.0);
 +	float best_l = 0.0;
-+	[loop] for (int y = 0; y < kTile; ++y)
++	// Every second pixel is enough to find the strongest motion in a tile, and costs a
++	// quarter of the reads.
++	[loop] for (int y = 0; y < kTile; y += 2)
 +	{
-+		[loop] for (int x = 0; x < kTile; ++x)
++		[loop] for (int x = 0; x < kTile; x += 2)
 +		{
-+			float2 uv = (base + float2(x, y) + 0.5) * inv_size;
++			float2 uv = (base + float2(x, y) + 1.0) * inv_size;
 +			float2 v = velocity_px(uv, depth_at(uv));
 +			float l = dot(v, v);
 +			if (l > best_l)
@@ -653,7 +894,9 @@ diff -ruN AeonSR-orig/src/post/motion_blur.cpp AeonSR-main/src/post/motion_blur.
 +	float lc = length(vc);
 +	float uc = max(1.0 - zc, 0.000001);
 +
-+	float n = clamp(samples, 4.0, 48.0);
++	// A short streak does not need the full sample count: about one sample per 1.3 pixels
++	// of streak is as smooth as more, so slow movement costs less than fast.
++	float n = clamp(min(samples, ceil(ln * 0.75) + 2.0), 4.0, 48.0);
 +	float jit = grad_noise(px) - 0.5;
 +
 +	float3 sum = c0.rgb;
