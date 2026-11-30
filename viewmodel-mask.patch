@@ -39,8 +39,8 @@ diff -ruN AeonSR-orig/include/aeon_sr/core/app.hpp AeonSR-main/include/aeon_sr/c
  	void write_report(const PanelState &state, bool to_clipboard);
 diff -ruN AeonSR-orig/include/aeon_sr/core/cpu_timings.hpp AeonSR-main/include/aeon_sr/core/cpu_timings.hpp
 --- AeonSR-orig/include/aeon_sr/core/cpu_timings.hpp	1970-01-01 00:00:00.000000000 +0000
-+++ AeonSR-main/include/aeon_sr/core/cpu_timings.hpp	2026-11-29 04:24:11.627839209 +0000
-@@ -0,0 +1,123 @@
++++ AeonSR-main/include/aeon_sr/core/cpu_timings.hpp	2026-11-30 04:50:44.487049956 +0000
+@@ -0,0 +1,127 @@
 +#pragma once
 +
 +#include <Windows.h>
@@ -72,7 +72,9 @@ diff -ruN AeonSR-orig/include/aeon_sr/core/cpu_timings.hpp AeonSR-main/include/a
 +		Host,
 +		Blur,
 +		Finish,
-+		Tail,
++		ArmJitter,
++		FlowProbe,
++		State,
 +		Count
 +	};
 +
@@ -143,15 +145,17 @@ diff -ruN AeonSR-orig/include/aeon_sr/core/cpu_timings.hpp AeonSR-main/include/a
 +			return false;
 +		auto at = [&ms](Bucket b) { return ms[static_cast<uint32_t>(b)]; };
 +		const double total = at(Bucket::Prelude) + at(Bucket::BridgeIn) + at(Bucket::Setup) + at(Bucket::Depth) +
-+			at(Bucket::Flow) + at(Bucket::Plan) + at(Bucket::Engine) + at(Bucket::Finish) + at(Bucket::Tail);
-+		wchar_t buf[768];
++			at(Bucket::Flow) + at(Bucket::Plan) + at(Bucket::Engine) + at(Bucket::Finish) + at(Bucket::ArmJitter) +
++			at(Bucket::FlowProbe) + at(Bucket::State);
++		wchar_t buf[1024];
 +		std::swprintf(buf, sizeof(buf) / sizeof(buf[0]),
 +			L"cpu: %u frames, %.2f ms a frame on the present thread, of which: before the bridge %.2f, "
 +			L"copy in %.2f, setup %.2f, depth %.2f, motion %.2f, planning %.2f, engine work %.2f "
-+			L"(helper round trip %.2f, motion blur %.2f), copy out and finish %.2f, after %.2f",
++			L"(helper round trip %.2f, motion blur %.2f), copy out and finish %.2f, then: jitter arming %.2f, "
++			L"camera-motion probe %.2f, state notes %.2f",
 +			frames, total, at(Bucket::Prelude), at(Bucket::BridgeIn), at(Bucket::Setup), at(Bucket::Depth),
 +			at(Bucket::Flow), at(Bucket::Plan), at(Bucket::Engine), at(Bucket::Host), at(Bucket::Blur),
-+			at(Bucket::Finish), at(Bucket::Tail));
++			at(Bucket::Finish), at(Bucket::ArmJitter), at(Bucket::FlowProbe), at(Bucket::State));
 +		*line = buf;
 +		return true;
 +	}
@@ -253,6 +257,26 @@ diff -ruN AeonSR-orig/include/aeon_sr/interop/gpu12.hpp AeonSR-main/include/aeon
  		Count
  	};
  	static const char *label(Stage s) noexcept;
+diff -ruN AeonSR-orig/include/aeon_sr/motion/flow_probe.hpp AeonSR-main/include/aeon_sr/motion/flow_probe.hpp
+--- AeonSR-orig/include/aeon_sr/motion/flow_probe.hpp	2026-11-28 04:44:12.322217756 +0000
++++ AeonSR-main/include/aeon_sr/motion/flow_probe.hpp	2026-11-30 04:50:44.484756487 +0000
+@@ -7,10 +7,14 @@
+ namespace aeon_sr {
+ 
+ struct FlowProbe11 {
++	// Copies go into a ring and the oldest one is read without waiting. Reading last
++	// frame's copy and waiting for it made the render thread wait for the GPU to finish the
++	// whole previous frame, every frame.
++	static constexpr int kRing = 3;
+ 	ID3D11Device *device = nullptr;
+-	ID3D11Texture2D *staging[2] = {};
++	ID3D11Texture2D *staging[kRing] = {};
+ 	int idx = 0;
+-	bool have_prev = false;
++	int filled = 0;
+ 
+ 	bool ensure(ID3D11Device *dev);
+ 	void release();
 diff -ruN AeonSR-orig/include/aeon_sr/post/motion_blur.hpp AeonSR-main/include/aeon_sr/post/motion_blur.hpp
 --- AeonSR-orig/include/aeon_sr/post/motion_blur.hpp	1970-01-01 00:00:00.000000000 +0000
 +++ AeonSR-main/include/aeon_sr/post/motion_blur.hpp	2026-11-28 22:36:15.215753607 +0000
@@ -337,7 +361,7 @@ diff -ruN AeonSR-orig/include/aeon_sr/post/motion_blur.hpp AeonSR-main/include/a
 +}
 diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
 --- AeonSR-orig/src/core/app.cpp	2026-11-28 04:44:12.325338204 +0000
-+++ AeonSR-main/src/core/app.cpp	2026-11-29 04:24:35.694659449 +0000
++++ AeonSR-main/src/core/app.cpp	2026-11-30 04:50:44.487889529 +0000
 @@ -507,6 +507,8 @@
  void App::run_engine_work(reshade::api::effect_runtime *runtime, const FrameInputs &inputs,
  	const FramePlan &plan, UpscalerBackend *backend, const UpscalerParams &params)
@@ -461,11 +485,19 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  	if (hud_detected_ && inputs.have_motion_vectors && inputs.engine.motion != nullptr) {
  		const StageScope clear_time(stage_times_, StageTimings::Stage::Clear, inputs);
  		(void)hud_restore_.clear_motion(inputs.engine.device, inputs.engine.cmd, inputs.engine.motion,
-@@ -3912,11 +3951,13 @@
+@@ -3906,17 +3945,21 @@
+ 	if (finish_frame(runtime, cmd_list, inputs))
+ 		jitter_.note_reached_game();
+ 	arm_scene_jitter(runtime, inputs);
++	cpu_.lap(CpuTimings::Bucket::ArmJitter);
+ 
+ 	float motion_px = 0.0f;
+ 	if (probes_.sample_flow(pctx, inputs, motion_px))
  		history_.last_motion_px = motion_px;
++	cpu_.lap(CpuTimings::Bucket::FlowProbe);
  
  	note_state();
-+	cpu_.lap(CpuTimings::Bucket::Tail);
++	cpu_.lap(CpuTimings::Bucket::State);
  }
  
  bool App::finish_frame(reshade::api::effect_runtime *runtime,
@@ -707,6 +739,72 @@ diff -ruN AeonSR-orig/src/interop/gpu12.cpp AeonSR-main/src/interop/gpu12.cpp
  	case Stage::Count: break;
  	}
  	return "?";
+diff -ruN AeonSR-orig/src/motion/flow_probe.cpp AeonSR-main/src/motion/flow_probe.cpp
+--- AeonSR-orig/src/motion/flow_probe.cpp	2026-11-28 04:44:12.335342307 +0000
++++ AeonSR-main/src/motion/flow_probe.cpp	2026-11-30 04:50:44.485971847 +0000
+@@ -7,7 +7,7 @@
+ 
+ bool FlowProbe11::ensure(ID3D11Device *dev)
+ {
+-	if (device == dev && staging[0] != nullptr && staging[1] != nullptr)
++	if (device == dev && staging[0] != nullptr && staging[1] != nullptr && staging[2] != nullptr)
+ 		return true;
+ 	release();
+ 	device = dev;
+@@ -24,7 +24,7 @@
+ 	d.Usage = D3D11_USAGE_STAGING;
+ 	d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+ 
+-	for (int i = 0; i < 2; ++i) {
++	for (int i = 0; i < kRing; ++i) {
+ 		if (FAILED(device->CreateTexture2D(&d, nullptr, &staging[i]))) {
+ 			release();
+ 			return false;
+@@ -39,7 +39,7 @@
+ 		if (t != nullptr) { t->Release(); t = nullptr; }
+ 	}
+ 	device = nullptr;
+-	have_prev = false;
++	filled = 0;
+ 	idx = 0;
+ }
+ 
+@@ -49,26 +49,27 @@
+ 	if (ctx == nullptr || flow == nullptr || !ensure(device))
+ 		return false;
+ 
+-	const int cur = idx;
+-	const int prev = 1 - idx;
+-	ctx->CopyResource(staging[cur], flow);
+-	idx = prev;
++	ctx->CopyResource(staging[idx], flow);
++	idx = (idx + 1) % kRing;
++	if (filled < kRing)
++		++filled;
+ 
+ 	bool ok = false;
+-	if (have_prev) {
++	// The slot the next copy will go into holds the oldest one. If the GPU has not got that
++	// far yet the previous value simply stays: the result only feeds camera-cut detection.
++	if (filled >= kRing) {
+ 		D3D11_MAPPED_SUBRESOURCE m{};
+-		if (SUCCEEDED(ctx->Map(staging[prev], 0, D3D11_MAP_READ, 0, &m)) && m.pData != nullptr) {
++		if (SUCCEEDED(ctx->Map(staging[idx], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m)) && m.pData != nullptr) {
+ 			const uint16_t *const h = static_cast<const uint16_t *>(m.pData);
+ 			const float u = half_to_float(h[0]);
+ 			const float v = half_to_float(h[1]);
+-			ctx->Unmap(staging[prev], 0);
++			ctx->Unmap(staging[idx], 0);
+ 			const float dx = u * screen_w;
+ 			const float dy = v * screen_h;
+ 			out_motion_px = std::sqrt(dx * dx + dy * dy);
+ 			ok = true;
+ 		}
+ 	}
+-	have_prev = true;
+ 	return ok;
+ }
+ 
 diff -ruN AeonSR-orig/src/post/motion_blur.cpp AeonSR-main/src/post/motion_blur.cpp
 --- AeonSR-orig/src/post/motion_blur.cpp	1970-01-01 00:00:00.000000000 +0000
 +++ AeonSR-main/src/post/motion_blur.cpp	2026-11-29 04:24:47.668858832 +0000
