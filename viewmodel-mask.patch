@@ -474,7 +474,7 @@ diff -ruN AeonSR-orig/include/aeon_sr/post/motion_import.hpp AeonSR-main/include
 +}
 diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
 --- AeonSR-orig/src/core/app.cpp	2026-11-21 18:17:11.000000000 +0100
-+++ AeonSR-main/src/core/app.cpp	2026-11-30 06:30:27.838189857 +0100
++++ AeonSR-main/src/core/app.cpp	2026-11-30 06:59:23.896937735 +0100
 @@ -507,6 +507,8 @@
  void App::run_engine_work(reshade::api::effect_runtime *runtime, const FrameInputs &inputs,
  	const FramePlan &plan, UpscalerBackend *backend, const UpscalerParams &params)
@@ -531,7 +531,7 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  		depth_failed_ = true;
  		return;
  	}
-@@ -1353,6 +1378,143 @@
+@@ -1353,6 +1378,144 @@
  	}
  }
  
@@ -601,7 +601,8 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
 +			if (!hit)
 +				return;
 +			reshade::api::resource_view view = { 0 };
-+			rt->get_texture_binding(var, &view);
++			reshade::api::resource_view view_srgb = { 0 };
++			rt->get_texture_binding(var, &view, &view_srgb);
 +			if (view.handle != 0) {
 +				srv = view;
 +				matched = name;
@@ -675,7 +676,7 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  void App::run_internal_flow(reshade::api::effect_runtime *runtime, FrameInputs &inputs)
  {
  	const bool anyone_wants_motion =
-@@ -1361,7 +1523,8 @@
+@@ -1361,7 +1524,8 @@
  	motion_wanted_ = anyone_wants_motion;
  	flow_note_benign_ = false;
  	const bool wanted = anyone_wants_motion && !flow_failed_ &&
@@ -685,7 +686,7 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  	if (!wanted) {
  		flow_note_ = !anyone_wants_motion ? L"nothing needs motion this frame"
  			: flow_failed_ ? flow_note_
-@@ -1392,7 +1555,9 @@
+@@ -1392,7 +1556,9 @@
  	ID3D12Resource *const depth12 = inputs.depth_provider == DepthProvider::Normalized
  		? inputs.engine.depth : nullptr;
  
@@ -696,7 +697,7 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  
  	flow_.set_depth_logarithmic(depth_how_.logarithmic);
  	flow_.set_depth_from_motion(want_depth_from_motion(settings_.depth_from_motion,
-@@ -2245,6 +2410,8 @@
+@@ -2245,6 +2411,8 @@
  	release_game_scale();
  	frame_shift_fence_.release();
  	hud_restore_.release();
@@ -705,7 +706,7 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  	observer_.release();
  #if AEONSR_FRAME_GENERATION
  	framegen_.engine_gone();
-@@ -2774,6 +2941,11 @@
+@@ -2774,6 +2942,11 @@
  		break;
  	case LoadWindow::Step::Due:
  		diag_info("load", load_.take(now, read_load_process(), load_kept()));
@@ -717,7 +718,7 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  		break;
  	}
  }
-@@ -3460,6 +3632,7 @@
+@@ -3460,6 +3633,7 @@
  	if (parked_device_.load() != nullptr)
  		return;
  	const LoadScope load_time(load_);
@@ -725,7 +726,7 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  
  	{
  		RuntimeJitterCounts counts(runtime);
-@@ -3628,6 +3801,9 @@
+@@ -3628,6 +3802,9 @@
  	}
  
  	BridgeInputs bin = bridge_inputs_of(inputs, after_effects);
@@ -735,7 +736,7 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  	SceneSnapshotTaken snap;
  	split_plan_ = SplitPlan{};
  	probe_scene_ = nullptr;
-@@ -3664,7 +3840,9 @@
+@@ -3664,7 +3841,9 @@
  		}
  	}
  	BridgeFrame bframe;
@@ -745,7 +746,7 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  	latency_bridged_ = step == BridgeStep::Ok;
  	if (step != BridgeStep::Ok) {
  		const std::wstring why = std::wstring(L"the frame could not be carried to the engine "
-@@ -3759,14 +3937,18 @@
+@@ -3759,14 +3938,18 @@
  		upscaler_capture_.scope_copy(ScopePlane::Mask, inputs.engine.device, inputs.engine.cmd, hud_restore_.mask(),
  			HudRestoreD3D12::kMaskState);
  
@@ -764,7 +765,7 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  	if (hud_detected_ && inputs.have_motion_vectors && inputs.engine.motion != nullptr) {
  		const StageScope clear_time(stage_times_, StageTimings::Stage::Clear, inputs);
  		(void)hud_restore_.clear_motion(inputs.engine.device, inputs.engine.cmd, inputs.engine.motion,
-@@ -3906,17 +4088,21 @@
+@@ -3906,17 +4089,21 @@
  	if (finish_frame(runtime, cmd_list, inputs))
  		jitter_.note_reached_game();
  	arm_scene_jitter(runtime, inputs);
@@ -786,7 +787,7 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  	if (bridge_ == nullptr || !inputs.engine.ready())
  		return false;
  	stage_times_.end(StageTimings::Stage::Total, inputs.engine.cmd);
-@@ -4421,6 +4607,9 @@
+@@ -4421,6 +4608,9 @@
  	s.have_global_flow = last_inputs_.have_global_flow;
  	s.color_info = last_inputs_.color_info;
  	s.motion_info = last_inputs_.motion_info;
