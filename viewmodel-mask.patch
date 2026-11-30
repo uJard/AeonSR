@@ -1,35 +1,52 @@
 diff -ruN AeonSR-orig/CMakeLists.txt AeonSR-main/CMakeLists.txt
---- AeonSR-orig/CMakeLists.txt	2026-11-28 04:44:12.313897609 +0000
-+++ AeonSR-main/CMakeLists.txt	2026-11-28 22:37:48.752941013 +0000
-@@ -186,6 +186,7 @@
+--- AeonSR-orig/CMakeLists.txt	2026-11-21 18:17:11.000000000 +0100
++++ AeonSR-main/CMakeLists.txt	2026-11-30 06:29:13.101423769 +0100
+@@ -186,6 +186,8 @@
    src/jitter/frame_shift.cpp
    src/core/frame_observer.cpp
    src/jitter/hud_restore.cpp
 +  src/post/motion_blur.cpp
++  src/post/motion_import.cpp
    src/interop/gpu12.cpp
    src/core/gpu_vendor.cpp
    src/motion/guide_builder.cpp
 diff -ruN AeonSR-orig/include/aeon_sr/core/app.hpp AeonSR-main/include/aeon_sr/core/app.hpp
---- AeonSR-orig/include/aeon_sr/core/app.hpp	2026-11-28 04:44:12.315548478 +0000
-+++ AeonSR-main/include/aeon_sr/core/app.hpp	2026-11-29 04:24:11.663247172 +0000
-@@ -42,6 +42,8 @@
+--- AeonSR-orig/include/aeon_sr/core/app.hpp	2026-11-21 18:17:11.000000000 +0100
++++ AeonSR-main/include/aeon_sr/core/app.hpp	2026-11-30 06:30:02.563319467 +0100
+@@ -42,6 +42,9 @@
  #include "aeon_sr/ngx/ngx_runtime.hpp"
  #include "aeon_sr/ngx/ngx_runtime_d3d12.hpp"
  #include "aeon_sr/depth/depth_normalize.hpp"
 +#include "aeon_sr/post/motion_blur.hpp"
++#include "aeon_sr/post/motion_import.hpp"
 +#include "aeon_sr/core/cpu_timings.hpp"
  #include "aeon_sr/motion/optical_flow.hpp"
  #include "aeon_sr/core/panel.hpp"
  #include "aeon_sr/jitter/scene_jitter_hooks.hpp"
-@@ -337,6 +339,7 @@
+@@ -309,6 +312,8 @@
+ 	void normalize_depth(FrameInputs &inputs);
+ 	void refresh_depth_convention(reshade::api::effect_runtime *runtime);
+ 	void run_internal_flow(reshade::api::effect_runtime *runtime, FrameInputs &inputs);
++	reshade::api::resource resolve_external_motion(reshade::api::effect_runtime *runtime, bool after_effects);
++	void run_external_motion(FrameInputs &inputs, bool carried);
+ 
+ 	JitterDriver jitter_{ scene_jitter() };
+ 	const char *jitter_note_ = "";
+@@ -337,6 +342,13 @@
  	ViewportClip viewport_clip() const noexcept;
  	FrameShiftD3D12 frame_shift_;
  	HudRestoreD3D12 hud_restore_;
 +	MotionBlurD3D12 motion_blur_;
++	MotionImportD3D12 motion_import_;
++	reshade::api::resource ext_motion_game_ = { 0 };
++	uint32_t ext_scan_tick_ = 0;
++	std::string ext_status_;
++	std::vector<std::string> ext_candidates_;
++	bool ext_active_ = false;
  	FrameObserverD3D12 observer_;
  	bool observed_ = false;
  	PictureHold picture_hold_;
-@@ -518,6 +521,7 @@
+@@ -518,6 +530,7 @@
  	LoadProcess read_load_process() const;
  	LoadKept load_kept();
  	LoadWindow load_;
@@ -38,8 +55,8 @@ diff -ruN AeonSR-orig/include/aeon_sr/core/app.hpp AeonSR-main/include/aeon_sr/c
  	double load_last_ms_ = -1.0;
  	void write_report(const PanelState &state, bool to_clipboard);
 diff -ruN AeonSR-orig/include/aeon_sr/core/cpu_timings.hpp AeonSR-main/include/aeon_sr/core/cpu_timings.hpp
---- AeonSR-orig/include/aeon_sr/core/cpu_timings.hpp	1970-01-01 00:00:00.000000000 +0000
-+++ AeonSR-main/include/aeon_sr/core/cpu_timings.hpp	2026-11-30 04:50:44.487049956 +0000
+--- AeonSR-orig/include/aeon_sr/core/cpu_timings.hpp	1970-01-01 01:00:00.000000000 +0100
++++ AeonSR-main/include/aeon_sr/core/cpu_timings.hpp	2026-11-30 06:25:57.843336306 +0100
 @@ -0,0 +1,127 @@
 +#pragma once
 +
@@ -168,10 +185,36 @@ diff -ruN AeonSR-orig/include/aeon_sr/core/cpu_timings.hpp AeonSR-main/include/a
 +};
 +
 +}
+diff -ruN AeonSR-orig/include/aeon_sr/core/frame_inputs.hpp AeonSR-main/include/aeon_sr/core/frame_inputs.hpp
+--- AeonSR-orig/include/aeon_sr/core/frame_inputs.hpp	2026-11-21 18:17:11.000000000 +0100
++++ AeonSR-main/include/aeon_sr/core/frame_inputs.hpp	2026-11-30 06:29:13.104258250 +0100
+@@ -18,7 +18,7 @@
+ 	bool using_backup_texture = false;
+ };
+ 
+-enum class MotionProvider : uint8_t { None = 0, Internal };
++enum class MotionProvider : uint8_t { None = 0, Internal, External };
+ 
+ enum class DepthProvider : uint8_t { None = 0, Generic, Normalized };
+ 
+diff -ruN AeonSR-orig/include/aeon_sr/core/panel.hpp AeonSR-main/include/aeon_sr/core/panel.hpp
+--- AeonSR-orig/include/aeon_sr/core/panel.hpp	2026-11-21 18:17:11.000000000 +0100
++++ AeonSR-main/include/aeon_sr/core/panel.hpp	2026-11-30 06:30:12.188720677 +0100
+@@ -21,6 +21,10 @@
+ 
+ struct PanelState {
+ 
++	std::string ext_motion_status;
++	std::vector<std::string> ext_motion_candidates;
++	bool ext_motion_active = false;
++
+ 	bool d3d12 = false;
+ 
+ 	GpuVendor gpu_vendor = GpuVendor::Unknown;
 diff -ruN AeonSR-orig/include/aeon_sr/core/settings.hpp AeonSR-main/include/aeon_sr/core/settings.hpp
---- AeonSR-orig/include/aeon_sr/core/settings.hpp	2026-11-28 04:44:12.317405013 +0000
-+++ AeonSR-main/include/aeon_sr/core/settings.hpp	2026-11-28 22:37:48.755268557 +0000
-@@ -242,6 +242,18 @@
+--- AeonSR-orig/include/aeon_sr/core/settings.hpp	2026-11-21 18:17:11.000000000 +0100
++++ AeonSR-main/include/aeon_sr/core/settings.hpp	2026-11-30 06:29:13.101660840 +0100
+@@ -242,6 +242,27 @@
  	unsigned int report_key = 0;
  	std::string flight_fault;
  	bool keep_interface = true;
@@ -187,10 +230,19 @@ diff -ruN AeonSR-orig/include/aeon_sr/core/settings.hpp AeonSR-main/include/aeon
 +	unsigned int motion_blur_samples = 16;
 +	float motion_blur_max_px = 48.0f;
 +	bool motion_blur_keep_weapon = true;
++
++	// Motion source. false = Aeon SR's own optical flow. true = take the vectors from the
++	// texture of another ReShade effect (needs "Upscale after effects" so that effect has
++	// already run on this frame).
++	bool motion_external = false;
++	std::string motion_ext_texture = "texMotionVectors";
++	bool motion_ext_pixels = false;
++	bool motion_ext_invert = false;
++	float motion_ext_scale = 1.0f;
  	bool force_system_memory = false;
  
  #if AEONSR_FRAME_GENERATION
-@@ -305,6 +317,17 @@
+@@ -305,6 +326,17 @@
  	bool verbose_log = false;
  
  	unsigned int debug_view = 0;
@@ -209,8 +261,8 @@ diff -ruN AeonSR-orig/include/aeon_sr/core/settings.hpp AeonSR-main/include/aeon
  
  void load_settings(Settings &out, const std::wstring &ini_path);
 diff -ruN AeonSR-orig/include/aeon_sr/depth/depth_normalize.hpp AeonSR-main/include/aeon_sr/depth/depth_normalize.hpp
---- AeonSR-orig/include/aeon_sr/depth/depth_normalize.hpp	2026-11-28 04:44:12.317664415 +0000
-+++ AeonSR-main/include/aeon_sr/depth/depth_normalize.hpp	2026-11-28 04:44:44.864936273 +0000
+--- AeonSR-orig/include/aeon_sr/depth/depth_normalize.hpp	2026-11-21 18:17:11.000000000 +0100
++++ AeonSR-main/include/aeon_sr/depth/depth_normalize.hpp	2026-11-30 06:25:57.843342327 +0100
 @@ -10,6 +10,16 @@
  
  namespace aeon_sr {
@@ -247,8 +299,8 @@ diff -ruN AeonSR-orig/include/aeon_sr/depth/depth_normalize.hpp AeonSR-main/incl
  
  	ID3D12Device *device_ = nullptr;
 diff -ruN AeonSR-orig/include/aeon_sr/interop/gpu12.hpp AeonSR-main/include/aeon_sr/interop/gpu12.hpp
---- AeonSR-orig/include/aeon_sr/interop/gpu12.hpp	2026-11-28 04:44:12.320605205 +0000
-+++ AeonSR-main/include/aeon_sr/interop/gpu12.hpp	2026-11-29 04:24:11.663590656 +0000
+--- AeonSR-orig/include/aeon_sr/interop/gpu12.hpp	2026-11-21 18:17:11.000000000 +0100
++++ AeonSR-main/include/aeon_sr/interop/gpu12.hpp	2026-11-30 06:25:57.843342327 +0100
 @@ -59,6 +59,7 @@
  		Clear,
  		Register,
@@ -258,8 +310,8 @@ diff -ruN AeonSR-orig/include/aeon_sr/interop/gpu12.hpp AeonSR-main/include/aeon
  	};
  	static const char *label(Stage s) noexcept;
 diff -ruN AeonSR-orig/include/aeon_sr/motion/flow_probe.hpp AeonSR-main/include/aeon_sr/motion/flow_probe.hpp
---- AeonSR-orig/include/aeon_sr/motion/flow_probe.hpp	2026-11-28 04:44:12.322217756 +0000
-+++ AeonSR-main/include/aeon_sr/motion/flow_probe.hpp	2026-11-30 04:50:44.484756487 +0000
+--- AeonSR-orig/include/aeon_sr/motion/flow_probe.hpp	2026-11-21 18:17:11.000000000 +0100
++++ AeonSR-main/include/aeon_sr/motion/flow_probe.hpp	2026-11-30 06:25:57.843342327 +0100
 @@ -7,10 +7,14 @@
  namespace aeon_sr {
  
@@ -278,8 +330,8 @@ diff -ruN AeonSR-orig/include/aeon_sr/motion/flow_probe.hpp AeonSR-main/include/
  	bool ensure(ID3D11Device *dev);
  	void release();
 diff -ruN AeonSR-orig/include/aeon_sr/post/motion_blur.hpp AeonSR-main/include/aeon_sr/post/motion_blur.hpp
---- AeonSR-orig/include/aeon_sr/post/motion_blur.hpp	1970-01-01 00:00:00.000000000 +0000
-+++ AeonSR-main/include/aeon_sr/post/motion_blur.hpp	2026-11-28 22:36:15.215753607 +0000
+--- AeonSR-orig/include/aeon_sr/post/motion_blur.hpp	1970-01-01 01:00:00.000000000 +0100
++++ AeonSR-main/include/aeon_sr/post/motion_blur.hpp	2026-11-30 06:25:57.843342327 +0100
 @@ -0,0 +1,78 @@
 +#pragma once
 +
@@ -359,9 +411,70 @@ diff -ruN AeonSR-orig/include/aeon_sr/post/motion_blur.hpp AeonSR-main/include/a
 +};
 +
 +}
+diff -ruN AeonSR-orig/include/aeon_sr/post/motion_import.hpp AeonSR-main/include/aeon_sr/post/motion_import.hpp
+--- AeonSR-orig/include/aeon_sr/post/motion_import.hpp	1970-01-01 01:00:00.000000000 +0100
++++ AeonSR-main/include/aeon_sr/post/motion_import.hpp	2026-11-30 06:29:01.548173988 +0100
+@@ -0,0 +1,57 @@
++#pragma once
++
++#include <d3d12.h>
++#include <dxgi.h>
++
++#include <cstdint>
++
++#include "aeon_sr/interop/gpu12.hpp"
++
++namespace aeon_sr {
++
++// Turns a motion-vector texture made by another ReShade effect (qUINT_motionvectors,
++// Launchpad, vort_Motion, LumaFlow ...) into the form the rest of Aeon SR expects:
++// a R16G16_FLOAT texture holding the movement as a fraction of the screen.
++struct MotionImportParams {
++	// The source stores pixels instead of a fraction of the screen.
++	bool pixels = false;
++	// Flip the direction of every vector.
++	bool invert = false;
++	// Multiplies every vector.
++	float scale = 1.0f;
++};
++
++class MotionImportD3D12 {
++public:
++	// Reads `src` (already on the engine device) and writes the converted vectors into
++	// an internal texture. On success returns that texture, which is left in
++	// `published_state()` and stays valid until the next call or release().
++	ID3D12Resource *apply(ID3D12Device *device, ID3D12CommandQueue *queue, Gpu12Fence &fence,
++		ID3D12GraphicsCommandList *cmd, ID3D12Resource *src, D3D12_RESOURCE_STATES src_state,
++		const MotionImportParams &params);
++
++	static D3D12_RESOURCE_STATES published_state() noexcept
++	{
++		return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++	}
++
++	void release() noexcept;
++
++private:
++	bool ensure_pipeline(ID3D12Device *device);
++	bool ensure_target(ID3D12Device *device, ID3D12CommandQueue *queue, Gpu12Fence &fence, uint32_t w, uint32_t h);
++
++	ID3D12RootSignature *root_ = nullptr;
++	ID3D12PipelineState *pso_ = nullptr;
++	ID3D12DescriptorHeap *srv_heap_ = nullptr;
++	ID3D12DescriptorHeap *rtv_heap_ = nullptr;
++	uint32_t srv_stride_ = 0, rtv_stride_ = 0;
++	uint32_t ring_ = 0;
++	bool failed_ = false;
++
++	ID3D12Resource *target_ = nullptr;
++	uint32_t w_ = 0, h_ = 0;
++	bool target_failed_ = false;
++};
++
++}
 diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
---- AeonSR-orig/src/core/app.cpp	2026-11-28 04:44:12.325338204 +0000
-+++ AeonSR-main/src/core/app.cpp	2026-11-30 04:50:44.487889529 +0000
+--- AeonSR-orig/src/core/app.cpp	2026-11-21 18:17:11.000000000 +0100
++++ AeonSR-main/src/core/app.cpp	2026-11-30 06:30:27.838189857 +0100
 @@ -507,6 +507,8 @@
  void App::run_engine_work(reshade::api::effect_runtime *runtime, const FrameInputs &inputs,
  	const FramePlan &plan, UpscalerBackend *backend, const UpscalerParams &params)
@@ -418,7 +531,161 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  		depth_failed_ = true;
  		return;
  	}
-@@ -1392,7 +1417,9 @@
+@@ -1353,6 +1378,143 @@
+ 	}
+ }
+ 
++namespace {
++
++std::string lower_ascii(std::string s)
++{
++	for (char &c : s)
++		if (c >= 'A' && c <= 'Z')
++			c = static_cast<char>(c - 'A' + 'a');
++	return s;
++}
++
++bool looks_like_motion(const std::string &lower)
++{
++	return lower.find("motion") != std::string::npos || lower.find("flow") != std::string::npos ||
++		lower.find("vector") != std::string::npos || lower.find("velocity") != std::string::npos;
++}
++
++bool external_format_ok(reshade::api::format f) noexcept
++{
++	return f == reshade::api::format::r16g16_float || f == reshade::api::format::r32g32_float ||
++		f == reshade::api::format::r16g16b16a16_float || f == reshade::api::format::r32g32b32a32_float;
++}
++
++}
++
++// Finds the texture another ReShade effect writes its motion vectors to and returns the
++// game-side resource, so the bridge can carry it to the engine. Returns { 0 } (and says
++// why in ext_status_) when it cannot be used, and Aeon SR's own flow runs instead.
++reshade::api::resource App::resolve_external_motion(reshade::api::effect_runtime *runtime, bool after_effects)
++{
++	ext_status_.clear();
++	ext_active_ = false;
++	reshade::api::device *const device = runtime != nullptr ? runtime->get_device() : nullptr;
++	if (device == nullptr)
++		return { 0 };
++	if (device->get_api() != reshade::api::device_api::d3d11) {
++		ext_status_ = "An external motion source works with Direct3D 11 games only for now.";
++		return { 0 };
++	}
++
++	const bool rescan = (ext_scan_tick_++ % 60u) == 0u;
++	std::vector<std::string> names;
++	const std::string want = lower_ascii(settings_.motion_ext_texture);
++	const std::string want_ns = "::" + want;
++	reshade::api::resource_view srv = { 0 };
++	std::string matched;
++
++	runtime->enumerate_texture_variables(nullptr,
++		[&](reshade::api::effect_runtime *rt, reshade::api::effect_texture_variable var) {
++			char name[160] = {};
++			size_t len = sizeof(name);
++			rt->get_texture_variable_name(var, name, &len);
++			const std::string lname = lower_ascii(name);
++			if (rescan && looks_like_motion(lname)) {
++				bool seen = false;
++				for (const std::string &n : names)
++					seen = seen || n == name;
++				if (!seen)
++					names.emplace_back(name);
++			}
++			if (srv.handle != 0)
++				return;
++			const bool hit = lname == want ||
++				(lname.size() > want_ns.size() && lname.compare(lname.size() - want_ns.size(), want_ns.size(), want_ns) == 0);
++			if (!hit)
++				return;
++			reshade::api::resource_view view = { 0 };
++			rt->get_texture_binding(var, &view);
++			if (view.handle != 0) {
++				srv = view;
++				matched = name;
++			}
++		});
++	if (rescan)
++		ext_candidates_ = std::move(names);
++
++	if (srv.handle == 0) {
++		ext_status_ = "No texture called '" + settings_.motion_ext_texture +
++			"' found. Is the motion effect switched on in ReShade's technique list?";
++		return { 0 };
++	}
++	if (!after_effects) {
++		ext_status_ = "Turn on 'Upscale the ReShade effects' (above), or the vectors are a frame late.";
++		return { 0 };
++	}
++	const reshade::api::resource res = device->get_resource_from_view(srv);
++	if (res.handle == 0) {
++		ext_status_ = "The texture '" + matched + "' has no resource yet.";
++		return { 0 };
++	}
++	const reshade::api::resource_desc desc = device->get_resource_desc(res);
++	if (!external_format_ok(desc.texture.format)) {
++		ext_status_ = "The texture '" + matched + "' has a format Aeon SR cannot read as vectors (format id " +
++			std::to_string(static_cast<unsigned>(desc.texture.format)) +
++			"). Needs a 16 or 32 bit float, two channel texture.";
++		return { 0 };
++	}
++	ext_status_ = "Reading '" + matched + "' (" + std::to_string(desc.texture.width) + "x" +
++		std::to_string(desc.texture.height) + ")";
++	return res;
++}
++
++// Runs the unit / scale / direction pass on the carried copy and publishes the result as
++// the frame's motion vectors, in place of the built-in flow.
++void App::run_external_motion(FrameInputs &inputs, bool carried)
++{
++	ext_active_ = false;
++	if (!settings_.motion_external || !carried)
++		return;
++	if (!inputs.engine.ready() || inputs.engine.motion == nullptr || inputs.engine.cmd == nullptr) {
++		ext_status_ = "The vectors could not be carried to the engine device this frame.";
++		return;
++	}
++	MotionImportParams params;
++	params.pixels = settings_.motion_ext_pixels;
++	params.invert = settings_.motion_ext_invert;
++	params.scale = settings_.motion_ext_scale;
++	const D3D12_RESOURCE_DESC sd = inputs.engine.motion->GetDesc();
++	ID3D12Resource *const converted = motion_import_.apply(inputs.engine.device, inputs.engine.queue,
++		frame_shift_fence_, inputs.engine.cmd, inputs.engine.motion, inputs.engine.motion_state, params);
++	if (converted == nullptr) {
++		ext_status_ = "The external vectors could not be converted, the built-in flow is used instead.";
++		inputs.engine.motion = nullptr;
++		return;
++	}
++	inputs.engine.motion = converted;
++	inputs.engine.motion_state = MotionImportD3D12::published_state();
++	inputs.engine.confidence = nullptr;
++	inputs.engine.global_flow = nullptr;
++	inputs.have_motion_vectors = true;
++	inputs.have_motion_confidence = false;
++	inputs.have_global_flow = false;
++	inputs.motion_provider = MotionProvider::External;
++	inputs.motion_info = { static_cast<uint32_t>(sd.Width), sd.Height,
++		static_cast<uint32_t>(DXGI_FORMAT_R16G16_FLOAT) };
++	ext_active_ = true;
++}
++
+ void App::run_internal_flow(reshade::api::effect_runtime *runtime, FrameInputs &inputs)
+ {
+ 	const bool anyone_wants_motion =
+@@ -1361,7 +1523,8 @@
+ 	motion_wanted_ = anyone_wants_motion;
+ 	flow_note_benign_ = false;
+ 	const bool wanted = anyone_wants_motion && !flow_failed_ &&
+-		inputs.engine.ready() && inputs.motion_provider != MotionProvider::Internal;
++		inputs.engine.ready() && inputs.motion_provider != MotionProvider::Internal &&
++		inputs.motion_provider != MotionProvider::External;
+ 	if (!wanted) {
+ 		flow_note_ = !anyone_wants_motion ? L"nothing needs motion this frame"
+ 			: flow_failed_ ? flow_note_
+@@ -1392,7 +1555,9 @@
  	ID3D12Resource *const depth12 = inputs.depth_provider == DepthProvider::Normalized
  		? inputs.engine.depth : nullptr;
  
@@ -429,15 +696,16 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  
  	flow_.set_depth_logarithmic(depth_how_.logarithmic);
  	flow_.set_depth_from_motion(want_depth_from_motion(settings_.depth_from_motion,
-@@ -2245,6 +2272,7 @@
+@@ -2245,6 +2410,8 @@
  	release_game_scale();
  	frame_shift_fence_.release();
  	hud_restore_.release();
 +	motion_blur_.release();
++	motion_import_.release();
  	observer_.release();
  #if AEONSR_FRAME_GENERATION
  	framegen_.engine_gone();
-@@ -2774,6 +2802,11 @@
+@@ -2774,6 +2941,11 @@
  		break;
  	case LoadWindow::Step::Due:
  		diag_info("load", load_.take(now, read_load_process(), load_kept()));
@@ -449,7 +717,7 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  		break;
  	}
  }
-@@ -3460,6 +3493,7 @@
+@@ -3460,6 +3632,7 @@
  	if (parked_device_.load() != nullptr)
  		return;
  	const LoadScope load_time(load_);
@@ -457,7 +725,17 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  
  	{
  		RuntimeJitterCounts counts(runtime);
-@@ -3664,7 +3698,9 @@
+@@ -3628,6 +3801,9 @@
+ 	}
+ 
+ 	BridgeInputs bin = bridge_inputs_of(inputs, after_effects);
++	ext_motion_game_ = settings_.motion_external ? resolve_external_motion(runtime, after_effects)
++		: reshade::api::resource{ 0 };
++	bin.motion_vectors = ext_motion_game_;
+ 	SceneSnapshotTaken snap;
+ 	split_plan_ = SplitPlan{};
+ 	probe_scene_ = nullptr;
+@@ -3664,7 +3840,9 @@
  		}
  	}
  	BridgeFrame bframe;
@@ -467,7 +745,7 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  	latency_bridged_ = step == BridgeStep::Ok;
  	if (step != BridgeStep::Ok) {
  		const std::wstring why = std::wstring(L"the frame could not be carried to the engine "
-@@ -3759,14 +3795,17 @@
+@@ -3759,14 +3937,18 @@
  		upscaler_capture_.scope_copy(ScopePlane::Mask, inputs.engine.device, inputs.engine.cmd, hud_restore_.mask(),
  			HudRestoreD3D12::kMaskState);
  
@@ -480,12 +758,13 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
 +	cpu_.lap(CpuTimings::Bucket::Depth);
  	update_native_dlss();
  	update_ngx_layers();
++	run_external_motion(inputs, ext_motion_game_.handle != 0);
  	run_internal_flow(runtime, inputs);
 +	cpu_.lap(CpuTimings::Bucket::Flow);
  	if (hud_detected_ && inputs.have_motion_vectors && inputs.engine.motion != nullptr) {
  		const StageScope clear_time(stage_times_, StageTimings::Stage::Clear, inputs);
  		(void)hud_restore_.clear_motion(inputs.engine.device, inputs.engine.cmd, inputs.engine.motion,
-@@ -3906,17 +3945,21 @@
+@@ -3906,17 +4088,21 @@
  	if (finish_frame(runtime, cmd_list, inputs))
  		jitter_.note_reached_game();
  	arm_scene_jitter(runtime, inputs);
@@ -507,10 +786,43 @@ diff -ruN AeonSR-orig/src/core/app.cpp AeonSR-main/src/core/app.cpp
  	if (bridge_ == nullptr || !inputs.engine.ready())
  		return false;
  	stage_times_.end(StageTimings::Stage::Total, inputs.engine.cmd);
+@@ -4421,6 +4607,9 @@
+ 	s.have_global_flow = last_inputs_.have_global_flow;
+ 	s.color_info = last_inputs_.color_info;
+ 	s.motion_info = last_inputs_.motion_info;
++	s.ext_motion_status = ext_status_;
++	s.ext_motion_candidates = ext_candidates_;
++	s.ext_motion_active = ext_active_;
+ 	s.depth_info = last_inputs_.depth_info;
+ 	s.probe_unsupported = probes_.mv.unsupported;
+ 	s.probe_valid = probes_.mv.valid;
+diff -ruN AeonSR-orig/src/core/diag_report.cpp AeonSR-main/src/core/diag_report.cpp
+--- AeonSR-orig/src/core/diag_report.cpp	2026-11-21 18:17:11.000000000 +0100
++++ AeonSR-main/src/core/diag_report.cpp	2026-11-30 06:29:13.104667237 +0100
+@@ -42,6 +42,8 @@
+ 
+ const char *motion_text(MotionProvider p, i18n::Lang lang) noexcept
+ {
++	if (p == MotionProvider::External)
++		return "another ReShade effect";
+ 	return i18n::text(lang, p == MotionProvider::Internal ? i18n::S::hd_motion_builtin : i18n::S::hd_none);
+ }
+ 
+diff -ruN AeonSR-orig/src/core/frame_inputs.cpp AeonSR-main/src/core/frame_inputs.cpp
+--- AeonSR-orig/src/core/frame_inputs.cpp	2026-11-21 18:17:11.000000000 +0100
++++ AeonSR-main/src/core/frame_inputs.cpp	2026-11-30 06:29:13.104433320 +0100
+@@ -8,6 +8,7 @@
+ {
+ 	switch (p) {
+ 	case MotionProvider::Internal: return "built-in optical flow";
++	case MotionProvider::External: return "another ReShade effect";
+ 	default: return "none";
+ 	}
+ }
 diff -ruN AeonSR-orig/src/core/panel.cpp AeonSR-main/src/core/panel.cpp
---- AeonSR-orig/src/core/panel.cpp	2026-11-28 04:44:12.328402104 +0000
-+++ AeonSR-main/src/core/panel.cpp	2026-11-28 22:37:48.760496962 +0000
-@@ -1411,6 +1411,77 @@
+--- AeonSR-orig/src/core/panel.cpp	2026-11-21 18:17:11.000000000 +0100
++++ AeonSR-main/src/core/panel.cpp	2026-11-30 06:30:36.862827413 +0100
+@@ -1411,6 +1411,124 @@
  			technical_hint(state.debug_view_note);
  	}
  
@@ -521,6 +833,53 @@ diff -ruN AeonSR-orig/src/core/panel.cpp AeonSR-main/src/core/panel.cpp
 +	}
 +	hint("Uses fewer search steps over a smaller area for the motion estimate, which costs less GPU time. "
 +		"Fast camera turns may be tracked a little less well. Off = the original, heavier setting.");
++
++	ui::subsection("Motion source");
++	if (ui::toggle("Use another ReShade effect for motion", &settings.motion_external)) {
++		actions.invalidate_history = true;
++		actions.persist = true;
++	}
++	hint("Replaces Aeon SR's own motion estimation with the motion-vector texture of another ReShade "
++		"effect (qUINT_motionvectors, Launchpad, vort_Motion, LumaFlow ...). Switch that effect on in "
++		"ReShade's technique list, turn on 'Upscale the ReShade effects' above, then pick its texture. "
++		"Direct3D 11 games only for now. The built-in estimator is skipped while this works.");
++	{
++		const ui::Dim dim(!settings.motion_external);
++		if (!state.ext_motion_candidates.empty()) {
++			for (const std::string &name : state.ext_motion_candidates) {
++				const bool chosen = name == settings.motion_ext_texture;
++				if (ImGui::Selectable((name + (chosen ? "  (selected)" : "")).c_str(), chosen)) {
++					settings.motion_ext_texture = name;
++					actions.invalidate_history = true;
++					actions.persist = true;
++				}
++			}
++		} else {
++			ui::wrapped(ui::palette().warn,
++				"No motion-looking textures found yet. Switch the motion effect on in ReShade first.");
++		}
++		ImGui::TextDisabled("Texture used: %s", settings.motion_ext_texture.c_str());
++		if (ui::toggle("Vectors are in pixels", &settings.motion_ext_pixels)) {
++			actions.invalidate_history = true;
++			actions.persist = true;
++		}
++		hint("Off = the effect stores movement as a fraction of the screen (qUINT, Launchpad, vort, LumaFlow). "
++			"On = it stores whole pixels.");
++		if (ui::toggle("Flip vector direction", &settings.motion_ext_invert)) {
++			actions.invalidate_history = true;
++			actions.persist = true;
++		}
++		hint("If the picture ghosts or smears when you move, try this. The effects disagree on which way "
++			"a vector points.");
++		ui::slider_float("Vector strength", &settings.motion_ext_scale, 0.05f, 8.0f, "%.2f",
++			ImGuiSliderFlags_AlwaysClamp);
++		if (ImGui::IsItemDeactivatedAfterEdit())
++			actions.persist = true;
++		if (settings.motion_external && !state.ext_motion_status.empty()) {
++			const ui::Palette &epal = ui::palette();
++			ui::wrapped(state.ext_motion_active ? epal.ok : epal.warn, state.ext_motion_status.c_str());
++		}
++	}
 +
 +	ui::subsection("Viewmodel (first-person weapon)");
 +	if (ui::toggle("Mask the weapon from motion estimation", &settings.viewmodel_mask)) {
@@ -589,8 +948,8 @@ diff -ruN AeonSR-orig/src/core/panel.cpp AeonSR-main/src/core/panel.cpp
  	note("Powered by NVIDIA DLSS and the NVIDIA NGX SDK.");
  	note("NVIDIA, NVIDIA RTX and GeForce RTX are trademarks of NVIDIA Corporation.");
 diff -ruN AeonSR-orig/src/core/settings.cpp AeonSR-main/src/core/settings.cpp
---- AeonSR-orig/src/core/settings.cpp	2026-11-28 04:44:12.328860099 +0000
-+++ AeonSR-main/src/core/settings.cpp	2026-11-28 22:37:48.756505766 +0000
+--- AeonSR-orig/src/core/settings.cpp	2026-11-21 18:17:11.000000000 +0100
++++ AeonSR-main/src/core/settings.cpp	2026-11-30 06:29:13.103981131 +0100
 @@ -318,6 +318,20 @@
  	return std::clamp(v, 0.0f, kSharpnessMax);
  }
@@ -625,7 +984,7 @@ diff -ruN AeonSR-orig/src/core/settings.cpp AeonSR-main/src/core/settings.cpp
  		else if (key == "DepthFromMotion") out.depth_from_motion = parse_bool(val);
  		else if (key == "UpscalerCapture") out.upscaler_capture = parse_bool(val);
  		else if (key == "ScopeCapture") out.scope_capture = parse_bool(val);
-@@ -470,6 +490,12 @@
+@@ -470,6 +490,17 @@
  		}
  		else if (key == "FlightFault") out.flight_fault = val;
  		else if (key == "KeepInterface") out.keep_interface = parse_bool(val);
@@ -635,10 +994,15 @@ diff -ruN AeonSR-orig/src/core/settings.cpp AeonSR-main/src/core/settings.cpp
 +		else if (key == "MotionBlurSamples") out.motion_blur_samples = static_cast<unsigned int>(std::clamp(static_cast<long>(std::strtol(val.c_str(), nullptr, 10)), 4l, 48l));
 +		else if (key == "MotionBlurMaxPx") out.motion_blur_max_px = clamp_range_setting(static_cast<float>(std::atof(val.c_str())), 8.0f, 128.0f, 48.0f);
 +		else if (key == "MotionBlurKeepWeapon") out.motion_blur_keep_weapon = parse_bool(val);
++		else if (key == "MotionExternal") out.motion_external = parse_bool(val);
++		else if (key == "MotionExtTexture") { if (!val.empty() && val.size() < 96) out.motion_ext_texture = val; }
++		else if (key == "MotionExtPixels") out.motion_ext_pixels = parse_bool(val);
++		else if (key == "MotionExtInvert") out.motion_ext_invert = parse_bool(val);
++		else if (key == "MotionExtScale") out.motion_ext_scale = clamp_range_setting(static_cast<float>(std::atof(val.c_str())), 0.05f, 8.0f, 1.0f);
  		else if (key == "ForceSystemMemory") out.force_system_memory = parse_bool(val);
  #if AEONSR_FRAME_GENERATION
  		else if (key == "FrameGeneration") out.frame_generation = parse_bool(val);
-@@ -609,6 +635,12 @@
+@@ -609,6 +640,17 @@
  	if (!in.flight_fault.empty())
  		out << "FlightFault=" << in.flight_fault << "\n";
  	out << "KeepInterface=" << (in.keep_interface ? 1 : 0) << "\n";
@@ -648,10 +1012,15 @@ diff -ruN AeonSR-orig/src/core/settings.cpp AeonSR-main/src/core/settings.cpp
 +	out << "MotionBlurSamples=" << std::clamp(in.motion_blur_samples, 4u, 48u) << "\n";
 +	out << "MotionBlurMaxPx=" << clamp_range_setting(in.motion_blur_max_px, 8.0f, 128.0f, 48.0f) << "\n";
 +	out << "MotionBlurKeepWeapon=" << (in.motion_blur_keep_weapon ? 1 : 0) << "\n";
++	out << "MotionExternal=" << (in.motion_external ? 1 : 0) << "\n";
++	out << "MotionExtTexture=" << in.motion_ext_texture << "\n";
++	out << "MotionExtPixels=" << (in.motion_ext_pixels ? 1 : 0) << "\n";
++	out << "MotionExtInvert=" << (in.motion_ext_invert ? 1 : 0) << "\n";
++	out << "MotionExtScale=" << clamp_range_setting(in.motion_ext_scale, 0.05f, 8.0f, 1.0f) << "\n";
  	out << "ForceSystemMemory=" << (in.force_system_memory ? 1 : 0) << "\n";
  #if AEONSR_FRAME_GENERATION
  	out << "FrameGeneration=" << (in.frame_generation ? 1 : 0) << "\n";
-@@ -642,6 +674,12 @@
+@@ -642,6 +684,12 @@
  	out << "DebugInfo=" << (in.debug_info ? 1 : 0) << "\n";
  	out << "VerboseLog=" << (in.verbose_log ? 1 : 0) << "\n";
  	out << "DebugView=" << (in.debug_view < kDebugViewCount ? in.debug_view : 0u) << "\n";
@@ -665,8 +1034,8 @@ diff -ruN AeonSR-orig/src/core/settings.cpp AeonSR-main/src/core/settings.cpp
  
  }
 diff -ruN AeonSR-orig/src/depth/depth_normalize.cpp AeonSR-main/src/depth/depth_normalize.cpp
---- AeonSR-orig/src/depth/depth_normalize.cpp	2026-11-28 04:44:12.329099506 +0000
-+++ AeonSR-main/src/depth/depth_normalize.cpp	2026-11-28 04:44:44.865991137 +0000
+--- AeonSR-orig/src/depth/depth_normalize.cpp	2026-11-21 18:17:11.000000000 +0100
++++ AeonSR-main/src/depth/depth_normalize.cpp	2026-11-30 06:25:57.843699355 +0100
 @@ -29,6 +29,8 @@
  	float  y_offset;
  	float3 pad;
@@ -729,8 +1098,8 @@ diff -ruN AeonSR-orig/src/depth/depth_normalize.cpp AeonSR-main/src/depth/depth_
  	ID3D12DescriptorHeap *heaps[] = { heap_ };
  	cmd->SetDescriptorHeaps(1, heaps);
 diff -ruN AeonSR-orig/src/interop/gpu12.cpp AeonSR-main/src/interop/gpu12.cpp
---- AeonSR-orig/src/interop/gpu12.cpp	2026-11-28 04:44:12.332597132 +0000
-+++ AeonSR-main/src/interop/gpu12.cpp	2026-11-29 04:24:11.663849630 +0000
+--- AeonSR-orig/src/interop/gpu12.cpp	2026-11-21 18:17:11.000000000 +0100
++++ AeonSR-main/src/interop/gpu12.cpp	2026-11-30 06:25:57.843699355 +0100
 @@ -216,6 +216,7 @@
  	case Stage::Clear: return "clear motion";
  	case Stage::Register: return "register";
@@ -740,8 +1109,8 @@ diff -ruN AeonSR-orig/src/interop/gpu12.cpp AeonSR-main/src/interop/gpu12.cpp
  	}
  	return "?";
 diff -ruN AeonSR-orig/src/motion/flow_probe.cpp AeonSR-main/src/motion/flow_probe.cpp
---- AeonSR-orig/src/motion/flow_probe.cpp	2026-11-28 04:44:12.335342307 +0000
-+++ AeonSR-main/src/motion/flow_probe.cpp	2026-11-30 04:50:44.485971847 +0000
+--- AeonSR-orig/src/motion/flow_probe.cpp	2026-11-21 18:17:11.000000000 +0100
++++ AeonSR-main/src/motion/flow_probe.cpp	2026-11-30 06:25:57.843699355 +0100
 @@ -7,7 +7,7 @@
  
  bool FlowProbe11::ensure(ID3D11Device *dev)
@@ -806,8 +1175,8 @@ diff -ruN AeonSR-orig/src/motion/flow_probe.cpp AeonSR-main/src/motion/flow_prob
  }
  
 diff -ruN AeonSR-orig/src/post/motion_blur.cpp AeonSR-main/src/post/motion_blur.cpp
---- AeonSR-orig/src/post/motion_blur.cpp	1970-01-01 00:00:00.000000000 +0000
-+++ AeonSR-main/src/post/motion_blur.cpp	2026-11-29 04:24:47.668858832 +0000
+--- AeonSR-orig/src/post/motion_blur.cpp	1970-01-01 01:00:00.000000000 +0100
++++ AeonSR-main/src/post/motion_blur.cpp	2026-11-30 06:25:57.843699355 +0100
 @@ -0,0 +1,569 @@
 +#include "aeon_sr/post/motion_blur.hpp"
 +
@@ -1374,6 +1743,263 @@ diff -ruN AeonSR-orig/src/post/motion_blur.cpp AeonSR-main/src/post/motion_blur.
 +	w_ = h_ = tile_w_ = tile_h_ = 0;
 +	ring_ = 0;
 +	targets_failed_ = false;
++	failed_ = false;
++}
++
++}
+diff -ruN AeonSR-orig/src/post/motion_import.cpp AeonSR-main/src/post/motion_import.cpp
+--- AeonSR-orig/src/post/motion_import.cpp	1970-01-01 01:00:00.000000000 +0100
++++ AeonSR-main/src/post/motion_import.cpp	2026-11-30 06:29:01.552783982 +0100
+@@ -0,0 +1,253 @@
++#include "aeon_sr/post/motion_import.hpp"
++
++#include "aeon_sr/core/com_release.hpp"
++#include "aeon_sr/core/diagnostics.hpp"
++#include "aeon_sr/core/dxgi_format_util.hpp"
++#include "aeon_sr/interop/blit_d3d12.hpp"
++#include "aeon_sr/interop/shader_cache.hpp"
++
++#include <d3dcompiler.h>
++
++#include <climits>
++#include <cstring>
++#include <string>
++
++namespace aeon_sr {
++
++namespace {
++
++constexpr uint32_t kRingSlots = 8;
++constexpr DXGI_FORMAT kOutFormat = DXGI_FORMAT_R16G16_FLOAT;
++
++// One pass: read the other effect's vector, drop anything that is not a number, apply
++// the unit / scale / direction and write it out as a screen fraction.
++const char kImportHlsl[] = R"(
++cbuffer C : register(b0)
++{
++	float2 mul;
++	float2 pad;
++};
++
++Texture2D<float4> t_src : register(t0);
++
++struct VSOut
++{
++	float4 pos : SV_Position;
++	float2 uv : TEXCOORD0;
++};
++
++VSOut VSMain(uint id : SV_VertexID)
++{
++	VSOut o;
++	o.uv = float2((id << 1) & 2, id & 2);
++	o.pos = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
++	return o;
++}
++
++float2 PSMain(VSOut i) : SV_Target
++{
++	float2 v = t_src.Load(int3(int2(i.pos.xy), 0)).xy;
++	if (!all(isfinite(v)))
++		v = float2(0.0, 0.0);
++	return v * mul;
++}
++)";
++
++ID3DBlob *compile(const char *entry, const char *target)
++{
++	ID3DBlob *err = nullptr;
++	ID3DBlob *const blob = shader_cache_compile(kImportHlsl, sizeof(kImportHlsl) - 1, "aeon_motion_import", entry,
++		target, D3DCOMPILE_OPTIMIZATION_LEVEL3, &err);
++	if (blob == nullptr) {
++		std::wstring what = L"external motion: shader " + std::wstring(entry, entry + std::strlen(entry)) +
++			L" did not compile";
++		if (err != nullptr) {
++			const char *text = static_cast<const char *>(err->GetBufferPointer());
++			what += L": " + std::wstring(text, text + std::strlen(text));
++			err->Release();
++		}
++		diag_error("flow", what);
++		return nullptr;
++	}
++	if (err != nullptr)
++		err->Release();
++	return blob;
++}
++
++}
++
++bool MotionImportD3D12::ensure_pipeline(ID3D12Device *device)
++{
++	if (root_ != nullptr && pso_ != nullptr)
++		return true;
++	if (failed_ || device == nullptr)
++		return false;
++
++	D3D12_DESCRIPTOR_RANGE range{};
++	range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
++	range.NumDescriptors = 1;
++	range.BaseShaderRegister = 0;
++
++	D3D12_ROOT_PARAMETER rp[2]{};
++	rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++	rp[0].Constants.ShaderRegister = 0;
++	rp[0].Constants.Num32BitValues = 4;
++	rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++	rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++	rp[1].DescriptorTable.NumDescriptorRanges = 1;
++	rp[1].DescriptorTable.pDescriptorRanges = &range;
++	rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++
++	D3D12_ROOT_SIGNATURE_DESC rs{};
++	rs.NumParameters = 2;
++	rs.pParameters = rp;
++
++	ID3DBlob *sig = nullptr, *sig_err = nullptr;
++	bool ok = SUCCEEDED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &sig_err));
++	safe_release(sig_err);
++	ok = ok && sig != nullptr && SUCCEEDED(device->CreateRootSignature(0, sig->GetBufferPointer(),
++		sig->GetBufferSize(), IID_PPV_ARGS(&root_)));
++	safe_release(sig);
++
++	ID3DBlob *vs = nullptr, *ps = nullptr;
++	if (ok) {
++		vs = compile("VSMain", "vs_5_0");
++		ps = compile("PSMain", "ps_5_0");
++		ok = vs != nullptr && ps != nullptr;
++	}
++	if (ok) {
++		D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
++		d.pRootSignature = root_;
++		d.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
++		d.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
++		d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
++		d.SampleMask = UINT_MAX;
++		d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
++		d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
++		d.RasterizerState.DepthClipEnable = TRUE;
++		d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++		d.NumRenderTargets = 1;
++		d.RTVFormats[0] = kOutFormat;
++		d.SampleDesc.Count = 1;
++		ok = SUCCEEDED(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso_)));
++	}
++	safe_release(vs);
++	safe_release(ps);
++
++	D3D12_DESCRIPTOR_HEAP_DESC hd{};
++	hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
++	hd.NumDescriptors = kRingSlots;
++	hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
++	ok = ok && SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srv_heap_)));
++	hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
++	hd.NumDescriptors = 1;
++	hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
++	ok = ok && SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtv_heap_)));
++	if (!ok) {
++		diag_error("flow", L"external motion: its pipeline could not be made");
++		release();
++		failed_ = true;
++		return false;
++	}
++	srv_stride_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++	rtv_stride_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
++	return true;
++}
++
++bool MotionImportD3D12::ensure_target(ID3D12Device *device, ID3D12CommandQueue *queue, Gpu12Fence &fence,
++	uint32_t w, uint32_t h)
++{
++	const bool same = w_ == w && h_ == h;
++	if (same && target_ != nullptr)
++		return true;
++	if (same && target_failed_)
++		return false;
++	if (target_ != nullptr) {
++		fence.signal_and_wait(device, queue);
++		safe_release(target_);
++	}
++	w_ = w;
++	h_ = h;
++	target_failed_ = !create_tex12(device, w, h, kOutFormat, false, published_state(), &target_);
++	if (target_failed_) {
++		diag_error("flow", L"external motion: its output texture could not be made");
++		return false;
++	}
++	return true;
++}
++
++ID3D12Resource *MotionImportD3D12::apply(ID3D12Device *device, ID3D12CommandQueue *queue, Gpu12Fence &fence,
++	ID3D12GraphicsCommandList *cmd, ID3D12Resource *src, D3D12_RESOURCE_STATES src_state,
++	const MotionImportParams &params)
++{
++	if (failed_ || device == nullptr || cmd == nullptr || src == nullptr)
++		return nullptr;
++	const D3D12_RESOURCE_DESC sd = src->GetDesc();
++	if (sd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || sd.Width == 0 || sd.Height == 0 ||
++		sd.SampleDesc.Count != 1)
++		return nullptr;
++	const uint32_t w = static_cast<uint32_t>(sd.Width), h = sd.Height;
++	if (!ensure_pipeline(device) || !ensure_target(device, queue, fence, w, h))
++		return nullptr;
++
++	float sx = params.scale * (params.invert ? -1.0f : 1.0f);
++	float sy = sx;
++	if (params.pixels) {
++		sx /= static_cast<float>(w);
++		sy /= static_cast<float>(h);
++	}
++	const float c[4] = { sx, sy, 0.0f, 0.0f };
++
++	ring_ = (ring_ + 1u) % kRingSlots;
++	D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu = srv_heap_->GetCPUDescriptorHandleForHeapStart();
++	srv_cpu.ptr += static_cast<SIZE_T>(ring_) * srv_stride_;
++	D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu = srv_heap_->GetGPUDescriptorHandleForHeapStart();
++	srv_gpu.ptr += static_cast<UINT64>(ring_) * srv_stride_;
++	D3D12_CPU_DESCRIPTOR_HANDLE rtv_cpu = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
++
++	D3D12_SHADER_RESOURCE_VIEW_DESC vd{};
++	vd.Format = view_format_for(sd.Format);
++	vd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++	vd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++	vd.Texture2D.MipLevels = 1;
++	device->CreateShaderResourceView(src, &vd, srv_cpu);
++	D3D12_RENDER_TARGET_VIEW_DESC rd{};
++	rd.Format = kOutFormat;
++	rd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
++	device->CreateRenderTargetView(target_, &rd, rtv_cpu);
++
++	barrier12(cmd, src, src_state, published_state());
++	barrier12(cmd, target_, published_state(), D3D12_RESOURCE_STATE_RENDER_TARGET);
++
++	const D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f };
++	const D3D12_RECT sc{ 0, 0, static_cast<LONG>(w), static_cast<LONG>(h) };
++	cmd->SetGraphicsRootSignature(root_);
++	cmd->SetDescriptorHeaps(1, &srv_heap_);
++	cmd->SetGraphicsRoot32BitConstants(0, 4, c, 0);
++	cmd->SetGraphicsRootDescriptorTable(1, srv_gpu);
++	cmd->OMSetRenderTargets(1, &rtv_cpu, FALSE, nullptr);
++	cmd->RSSetViewports(1, &vp);
++	cmd->RSSetScissorRects(1, &sc);
++	cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++	cmd->SetPipelineState(pso_);
++	cmd->DrawInstanced(3, 1, 0, 0);
++
++	barrier12(cmd, target_, D3D12_RESOURCE_STATE_RENDER_TARGET, published_state());
++	barrier12(cmd, src, published_state(), src_state);
++	return target_;
++}
++
++void MotionImportD3D12::release() noexcept
++{
++	safe_release(pso_);
++	safe_release(root_);
++	safe_release(srv_heap_);
++	safe_release(rtv_heap_);
++	safe_release(target_);
++	w_ = h_ = 0;
++	ring_ = 0;
++	target_failed_ = false;
 +	failed_ = false;
 +}
 +
